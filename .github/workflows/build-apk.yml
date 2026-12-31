@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Needed so the release step can create a GitHub Release and attach the APK.
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -27,13 +31,61 @@ jobs:
       # The FaceLandmarker model is downloaded by the build itself
       # (see downloadFaceModel in app/build.gradle.kts) and bundled
       # into the APK, so the installed app works fully offline.
-      - name: Build debug APK
+      - name: Build, test and lint
         run: gradle assembleDebug testDebugUnitTest lintDebug --stacktrace
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: LiveFaceSwap-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          
+
+      # Publish a GitHub Release with the APK attached, on pushes to main.
+      # The tag comes from versionName in app/build.gradle.kts, so bump
+      # the version for a fresh release; re-running with the same version
+      # updates the existing release asset instead of failing.
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts | head -1)
+          TAG="v${VERSION}"
+          cp app/build/outputs/apk/debug/app-debug.apk LiveFaceSwap.apk
+          cat > release-notes.md <<EOF
+          ## Live Face Swap ${TAG}
+
+          Real-time AI face swap that works like a camera: upload a plain
+          front-facing photo, the on-device AI recognises the face, and that
+          face is swapped onto your live camera face, syncing instantly
+          with your movement, blinking, talking and head turns. Includes a
+          natural real-time voice changer (Man, Woman, Young Boy, Young
+          Girl, Aged, and more, in Settings), MP4 video recording with the
+          swapped face + changed voice, and photo capture. Clean
+          camera-style interface, no mesh lines, instant blend-back when
+          the camera drops and returns.
+
+          ### Install (Android 8+)
+          1. Download **LiveFaceSwap.apk** below.
+          2. Open it on your Android phone and allow installation if asked.
+          3. Open **Live Face Swap**, allow camera permission, tap the face
+             button beside the shutter and choose a clear front-facing
+             photo. The swap is live immediately.
+
+          Everything runs on your phone: the AI model is bundled in the APK,
+          the app has no internet permission, and your photo/video never
+          leave the device. iPhone users: use the installable web app
+          (see the README).
+
+          *Honest status: compile, lint and the full unit/UI test suite pass
+          in CI; real-camera quality is being verified on physical devices.*
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" LiveFaceSwap.apk --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" LiveFaceSwap.apk \
+              --title "Live Face Swap ${TAG}" \
+              --notes-file release-notes.md
+          fi
