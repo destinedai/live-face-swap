@@ -117,7 +117,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
     private var poseAlpha = 1f
     private var targetPoseAlpha = 1f
     private var yawAmount = 0f
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    // Anti-aliasing is deliberately OFF for the mesh fill: with AA on,
+    // adjacent triangles can leave hairline gaps along their shared edges
+    // (background bleeding through as faint symmetrical lines across the
+    // face). AA off makes the triangulation watertight and invisible;
+    // the boundary stays smooth because the feather alpha gradient, not
+    // edge AA, softens it. Bitmap filtering stays on for smooth texture.
+    private val paint = Paint().apply {
+        isAntiAlias = false
         isFilterBitmap = true
     }
     private val isOvalVertex = BooleanArray(FaceMesh.VERTEX_COUNT).also { flags ->
@@ -245,7 +252,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 j += 8
             }
             movement /= max(1, moveSamples)
-            val alpha = (0.35f + movement * 18f).coerceIn(0.35f, 0.85f)
+            val alpha = (0.45f + movement * 24f).coerceIn(0.45f, 0.90f)
             for (k in 0 until count) {
                 // Expression landmarks (lips, eyelids, brows) follow almost
                 // immediately so opening her mouth or blinking syncs with no
@@ -493,7 +500,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         private const val FEATHER_START = 0.90f
 
         /** Expression landmarks take at least this much of each new frame. */
-        private const val EXPRESSION_ALPHA = 0.82f
+        private const val EXPRESSION_ALPHA = 0.90f
 
         /** Yaw proxy (0 frontal … 1 profile) where the graceful fade runs. */
         private const val FADE_START_YAW = 0.52f

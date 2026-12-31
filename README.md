@@ -32,8 +32,14 @@ never leave your device.
 
 ## Features
 
-- **Real-time face swap like a camera** — full-screen preview, clean minimal
-  interface: Upload photo · Swap on/off · Flip camera · Capture.
+*Version 1.2.1 — clean camera-style interface, voice changer in Settings, seamless no-mesh-lines rendering, instant upload-to-swap sync.*
+
+- **Real-time face swap like a camera** — full-screen preview with a clean,
+  normal-camera interface: a big round shutter button with **Photo | Video**
+  modes, the face-upload button right beside it (it becomes the round
+  thumbnail of your loaded photo), flip camera, and a small icon row on top.
+  Everything else — including the voice changer — lives in **Settings**
+  (the gear), so nothing covers your face.
 - **AI face recognition from your photo** — upload a plain, front-facing photo
   (no filters or effects needed); the app finds and locks onto the face.
 - **Expression sync** — the full 468-point face mesh (eyelids, brows, nose,
@@ -41,26 +47,38 @@ never leave your device.
   move the swapped face naturally. The mouth interior is left unmeshed, so
   your real teeth and tongue show through inside the swapped lips when you
   talk — perfectly in sync.
-- **Seamless blending** — feathered edges with no hard mask line, plus gentle
-  colour/brightness matching to your camera lighting, updated smoothly.
+- **Seamless blending, no mesh lines** — the swapped face is one smooth
+  surface: no triangle edges, wireframe or symmetrical lines are ever drawn
+  on your face, in the preview, in captured photos or in recorded video.
+  The interior is fully opaque and uniform, the mesh is rendered watertight
+  (no hairline seams between triangles), and only the outer boundary
+  feathers softly into your skin, with gentle colour/brightness matching
+  to your camera lighting, updated smoothly.
 - **Sideways turns handled gracefully** — as you turn, the boundary insets
   from your silhouette, the feather widens, folded triangles are culled, and
   at extreme profile angles the swap fades out smoothly instead of stretching
   like a flat mask, then fades back in as you return.
-- **Fast and smooth** — CameraX with latest-frame-only analysis, GPU-accelerated
-  on-device tracking with CPU fallback, adaptive smoothing (steady when still,
-  instant when you move, fastest on lips/eyelids), and a render path that draws
-  only the face mesh — never copies whole frames.
+- **Fast and smooth, instant sync** — both AI landmarkers are warmed up at
+  app start, so uploading a photo is just decode + one recognition pass and
+  the swap is live on the next tracked frame — no model-load wait. Live
+  tracking is CameraX latest-frame-only analysis (frames dropped, never
+  queued), GPU-accelerated on-device inference with CPU fallback, adaptive
+  smoothing (steady when still, near-instant when you move, fastest on
+  lips/eyelids), and a render path that draws only the face mesh — never
+  copies whole frames. At a 30 fps camera rate, fresh landmarks land every
+  ~33 ms and the whole motion-to-overlay path is engineered to stay well
+  under 100 ms on a decent phone, so sync feels immediate to the eye.
 - **Private by design** — the MediaPipe FaceLandmarker model is bundled in the
   APK. Everything works offline; nothing is sent anywhere.
 - **Real-time voice changer** — natural, real-sounding tones, not robot
   voices: **Natural · Man · Deep Man · Woman · Young Boy · Young Girl ·
   Aged Man · Aged Woman**, plus Pitch and Tone sliders to fine-tune to any
-  tone. Formant-preserving pitch shifting (the technique that keeps a voice
+  tone — all in **Settings**, every preset visible at once. Formant-preserving
+  pitch shifting (the technique that keeps a voice
   human instead of chipmunk-like), click-free preset switching, echo
   cancellation, and one-tap recording of your changed voice clip. Use
   headphones for the cleanest sound.
-- **Video recording with face + voice together** — tap **● Record video**
+- **Video recording with face + voice together** — in **Video** mode, tap the red shutter
   and the app records an MP4 (720×960, 30 fps) with the swapped face
   composited and your changed voice (or natural voice, if the changer is
   off) as the sound track. Recording timer, saved to your gallery
@@ -83,11 +101,15 @@ forms from this one repo:
 
 ### 🤖 Android — native APK (fastest, fully offline)
 
-1. Download `LiveFaceSwap.apk` (or the `LiveFaceSwap-debug-apk` artifact from
-   the latest [GitHub Actions run](../../actions)).
+1. Download **`LiveFaceSwap.apk`** from the latest
+   [**GitHub Release**](https://github.com/destinedai/live-face-swap/releases)
+   (or the `LiveFaceSwap-debug-apk` artifact from the latest
+   [GitHub Actions run](../../actions)).
 2. Open it on your Android phone and allow installation if asked.
-3. Open **Live Face Swap**, allow camera permission, tap **Upload photo** and
-   choose a clear front-facing photo — then look at the camera.
+3. Open **Live Face Swap**, allow camera permission, tap the **face button**
+   beside the shutter and choose a clear front-facing photo — then look at
+   the camera. Switch **Photo | Video** above the shutter; the voice changer
+   is in **Settings** (gear, top right).
 
 ### 🍎 iPhone / iPad / any other device — installable web app
 
@@ -125,7 +147,9 @@ so it is not stored in git — the build downloads it once from Google's
 official MediaPipe model storage and bundles it into the APK. After that first
 build, everything (including the installed app) works offline.
 
-Every push also builds the APK in CI — see
+Every push to `main` also builds, tests and lints the APK in CI and
+publishes it as a [GitHub Release](https://github.com/destinedai/live-face-swap/releases)
+with the APK attached — see
 [`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml).
 
 ## How it works

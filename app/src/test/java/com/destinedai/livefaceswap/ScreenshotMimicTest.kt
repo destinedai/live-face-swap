@@ -8,7 +8,6 @@ import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
 import android.view.View
-import android.widget.Button
 import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import java.io.File
@@ -104,48 +103,92 @@ class ScreenshotMimicTest {
     }
 
     @Test
-    fun `render main voice and recording UI states`() {
+    fun `render main settings and recording UI states`() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 activity.findViewById<View>(R.id.previewView).background =
                     syntheticScene(activity)
-                activity.findViewById<TextView>(R.id.statusText)
-                    .setText(R.string.status_face_locked)
                 activity.findViewById<View>(R.id.enableCameraButton).visibility = View.GONE
+                // Loaded-face state, as onSourceFaceLoaded leaves it: round
+                // thumbnail in the face button, hint gone, status pill up.
+                val thumb = Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888)
+                val tc = Canvas(thumb)
+                val tp = Paint(Paint.ANTI_ALIAS_FLAG)
+                tp.color = Color.rgb(214, 164, 128)
+                tc.drawRect(0f, 0f, 180f, 180f, tp)
+                tp.color = Color.rgb(35, 28, 24)
+                tc.drawOval(15f, -30f, 165f, 80f, tp)
+                tp.color = Color.rgb(214, 164, 128)
+                tc.drawOval(35f, 35f, 145f, 175f, tp)
+                tp.color = Color.rgb(35, 28, 24)
+                tc.drawCircle(68f, 95f, 7f, tp)
+                tc.drawCircle(112f, 95f, 7f, tp)
+                tp.color = Color.rgb(176, 84, 92)
+                tc.drawOval(72f, 132f, 108f, 150f, tp)
+                val onLoaded = MainActivity::class.java.getDeclaredMethod(
+                    "onSourceFaceLoaded", Bitmap::class.java
+                )
+                onLoaded.isAccessible = true
+                onLoaded.invoke(activity, thumb)
+                activity.findViewById<View>(R.id.faceHint).visibility = View.GONE
+                val status = activity.findViewById<TextView>(R.id.statusText)
+                status.setText(R.string.status_face_locked)
+                status.visibility = View.VISIBLE
+                status.alpha = 1f
 
                 render(activity, "app-screen-main.png")
                 for ((id, label) in listOf(
-                    R.id.statusText to "status",
-                    R.id.uploadButton to "upload",
-                    R.id.voiceButton to "voice",
-                    R.id.swapButton to "swap",
+                    R.id.swapToggleButton to "swap toggle",
+                    R.id.settingsButton to "settings",
+                    R.id.faceButton to "face button",
+                    R.id.shutterButton to "shutter",
                     R.id.flipButton to "flip",
-                    R.id.captureButton to "capture",
-                    R.id.recordVideoButton to "record"
+                    R.id.modeSelector to "mode selector"
                 )) assertInsideScreen(activity, id, label)
 
-                // Voice changer panel open (real click path; mic permission
-                // request is shadowed on the JVM).
-                activity.findViewById<Button>(R.id.voiceButton).performClick()
+                // Settings sheet open (real click path), voice changer inside.
+                activity.findViewById<View>(R.id.settingsButton).performClick()
                 assertTrue(
-                    activity.findViewById<View>(R.id.voicePanel).visibility == View.VISIBLE
+                    activity.findViewById<View>(R.id.settingsOverlay).visibility ==
+                        View.VISIBLE
                 )
-                render(activity, "app-screen-voice.png")
-                assertInsideScreen(activity, R.id.voicePanel, "voice panel")
+                // Sheet slide-in animation does not run on the JVM clock;
+                // settle it where the animation ends.
+                activity.findViewById<View>(R.id.settingsSheet).translationY = 0f
+                render(activity, "app-screen-settings.png")
+                assertInsideScreen(activity, R.id.settingsSheet, "settings sheet")
+                assertInsideScreen(activity, R.id.voiceSwitch, "voice switch")
                 assertInsideScreen(activity, R.id.recordVoiceButton, "record voice")
+                assertInsideScreen(activity, R.id.swapSwitch, "swap switch")
+                // All eight presets visible, no hidden scrolling.
+                val rows = activity.findViewById<android.widget.LinearLayout>(
+                    R.id.voicePresetRows
+                )
+                var chips = 0
+                for (i in 0 until rows.childCount) {
+                    chips += (rows.getChildAt(i) as android.widget.LinearLayout).childCount
+                }
+                assertTrue("expected 8 voice presets, got $chips", chips == 8)
 
-                // Recording state UI, set exactly as startVideoRecording does.
-                activity.findViewById<View>(R.id.voicePanel).visibility = View.GONE
+                // Recording state, via the real chrome-morphing code path.
+                activity.findViewById<View>(R.id.settingsOverlay).visibility = View.GONE
+                val setChrome = MainActivity::class.java.getDeclaredMethod(
+                    "setRecordingChrome", Boolean::class.javaPrimitiveType
+                )
+                setChrome.isAccessible = true
+                setChrome.invoke(activity, true)
+                // Dim animation does not progress on the JVM clock; settle
+                // controls at the alpha the animation ends at.
+                for (id in listOf(
+                    R.id.faceButton, R.id.flipButton, R.id.modePhoto,
+                    R.id.modeVideo, R.id.swapToggleButton, R.id.settingsButton
+                )) activity.findViewById<View>(id).alpha = 0.35f
                 val timer = activity.findViewById<TextView>(R.id.recordingTimer)
                 timer.visibility = View.VISIBLE
                 timer.text = "● 0:07"
-                val record = activity.findViewById<Button>(R.id.recordVideoButton)
-                record.setText(R.string.action_stop_recording)
-                record.setBackgroundResource(R.drawable.bg_button_recording)
-                activity.findViewById<TextView>(R.id.statusText)
-                    .setText(R.string.recording_started)
                 render(activity, "app-screen-recording.png")
                 assertInsideScreen(activity, R.id.recordingTimer, "recording timer")
+                assertInsideScreen(activity, R.id.shutterButton, "shutter recording")
             }
         }
     }

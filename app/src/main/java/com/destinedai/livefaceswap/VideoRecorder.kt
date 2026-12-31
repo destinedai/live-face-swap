@@ -725,7 +725,11 @@ class VideoRecorder(
                 }
             """
             private const val QUAD_FRAGMENT_SHADER = """
+                #ifdef GL_FRAGMENT_PRECISION_HIGH
+                precision highp float;
+                #else
                 precision mediump float;
+                #endif
                 uniform sampler2D uTexture;
                 varying vec2 vTexCoord;
                 void main() {
@@ -745,7 +749,11 @@ class VideoRecorder(
                 }
             """
             private const val MESH_FRAGMENT_SHADER = """
+                #ifdef GL_FRAGMENT_PRECISION_HIGH
+                precision highp float;
+                #else
                 precision mediump float;
+                #endif
                 uniform sampler2D uTexture;
                 uniform vec3 uColourScale;
                 varying vec2 vTexCoord;

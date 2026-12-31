@@ -39,6 +39,9 @@ class CameraFrameAnalyzer(
     private var poolIndex = 0
     private val matrix = Matrix()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    /** Reused every frame — no per-frame Canvas allocation. */
+    private val canvas = Canvas()
+    private var rowArray: ByteArray? = null
     private var frameCount = 0L
 
     override fun analyze(image: ImageProxy) {
@@ -68,7 +71,8 @@ class CameraFrameAnalyzer(
                 // Mirror to match the front-camera preview (selfie view).
                 matrix.postScale(-1f, 1f, uprightWidth / 2f, uprightHeight / 2f)
             }
-            Canvas(upright).drawBitmap(src, matrix, paint)
+            canvas.setBitmap(upright)
+            canvas.drawBitmap(src, matrix, paint)
 
             frameCount++
             if (frameCount % COLOUR_SAMPLE_EVERY_FRAMES == 0L) {
@@ -117,7 +121,8 @@ class CameraFrameAnalyzer(
             ?: ByteBuffer.allocateDirect(rowBytes * height).also { rowBuffer = it }
         packed.clear()
         val duplicate = buffer.duplicate()
-        val row = ByteArray(rowBytes)
+        val row = rowArray?.takeIf { it.size >= rowBytes }
+            ?: ByteArray(rowBytes).also { rowArray = it }
         for (y in 0 until height) {
             duplicate.position(y * rowStride)
             duplicate.get(row, 0, rowBytes)
