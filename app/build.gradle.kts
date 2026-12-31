@@ -41,7 +41,7 @@ android {
         // MediaPipe ships native libraries for these ABIs. Restricting to them
         // keeps the APK as small as possible without losing real devices.
         ndk {
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
     }
 
