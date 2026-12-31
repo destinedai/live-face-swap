@@ -1,4 +1,5 @@
 import java.net.URL
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -11,9 +12,11 @@ plugins {
 // the release build stays UNSIGNED rather than silently debug-signed, so
 // a customer APK cannot be produced by accident. See
 // docs/PRODUCTION_SIGNING.md for custody and CI secret setup.
-val keystoreProps = java.util.Properties().apply {
+val keystoreProps = Properties().apply {
     val propsFile = rootProject.file("keystore.properties")
-    if (propsFile.exists()) propsFile.inputStream().use { load(it) }
+    if (propsFile.exists()) {
+        propsFile.inputStream().use { stream -> load(stream) }
+    }
 }
 fun signingValue(envName: String, propName: String): String? =
     System.getenv(envName)?.takeIf { it.isNotBlank() }
