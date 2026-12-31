@@ -34,6 +34,10 @@ check("photo fallback alignment exists", html.includes("fallbackLandmarks"));
 check("no dead-end no-face rejection",
   !html.includes("No face found in that photo. Please choose"));
 check("voice natural bypass exists", html.includes("Natural = clean bypass"));
+check("web zoom pill + slider exist", html.includes("zoomPill") && html.includes("zoomSlider"));
+check("web zoom crops frame and landmarks together",
+  html.includes("cropW = video.videoWidth / zoomRatio") &&
+  html.includes("(p.x - (0.5 - 0.5 / zoomRatio)) * zoomRatio"));
 check("AI load failure handled with retry", html.includes("initAi") && html.includes("aiRetry"));
 
 try {

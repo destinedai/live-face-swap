@@ -9,7 +9,10 @@ import android.os.SystemClock
 import android.os.Looper
 import android.os.StatFs
 import android.view.HapticFeedbackConstants
+import android.animation.ValueAnimator
+import android.view.GestureDetector
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.widget.ImageView
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -109,6 +112,15 @@ class MainActivity : ComponentActivity() {
     private lateinit var lastCaptureThumbnail: ImageView
     private lateinit var shutterFlash: View
     private lateinit var torchButton: ImageButton
+    private lateinit var zoomLabel: TextView
+    private lateinit var zoomSlider: SeekBar
+    private var zoomRatio = 1f
+    private var zoomMinRatio = 1f
+    private var zoomMaxRatio = 1f
+    private var zoomAnimator: ValueAnimator? = null
+    private var suppressZoomSlider = false
+    private val adaptiveQuality = AdaptiveQualityController()
+    private var lastAdaptiveCheckMs = 0L
     private lateinit var flipButton: ImageButton
     private var camera: Camera? = null
     private var torchOn = false
@@ -228,14 +240,55 @@ class MainActivity : ComponentActivity() {
         lastCaptureThumbnail = findViewById(R.id.lastCaptureThumbnail)
         shutterFlash = findViewById(R.id.shutterFlash)
         torchButton = findViewById(R.id.torchButton)
+        zoomLabel = findViewById(R.id.zoomLabel)
+        zoomSlider = findViewById(R.id.zoomSlider)
+        setupZoomControls()
         setupVoicePanel()
         setupCameraChrome()
         shutterButton.setOnClickListener { onShutterTapped() }
         lastCaptureThumbnail.setOnClickListener { shareLastCapture() }
         torchButton.setOnClickListener { toggleTorch() }
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                private var startRatio = 1f
+                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                    startRatio = zoomRatio
+                    zoomAnimator?.cancel()
+                    return true
+                }
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    applyZoom(
+                        ZoomLogic.pinchZoom(
+                            startRatio, detector.scaleFactor,
+                            zoomMinRatio, zoomMaxRatio
+                        ),
+                        animate = false
+                    )
+                    return true
+                }
+            }
+        )
+        val gestureDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(event: MotionEvent): Boolean {
+                    applyZoom(
+                        ZoomLogic.doubleTapTarget(zoomRatio, zoomMinRatio, zoomMaxRatio),
+                        animate = true
+                    )
+                    return true
+                }
+                override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+                    tapToFocus(event.x, event.y)
+                    return true
+                }
+            }
+        )
         overlayView.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_DOWN) tapToFocus(event.x, event.y)
-            false
+            scaleDetector.onTouchEvent(event)
+            gestureDetector.onTouchEvent(event)
+            true
         }
 
         // FILL_CENTER matches the overlay's landmark mapping maths exactly.
@@ -253,6 +306,24 @@ class MainActivity : ComponentActivity() {
                 if (generation != cameraGeneration) return@FaceLandmarkerHelper
                 swapEngine.updateTarget(landmarks, width, height)
                 frameAnalyzer?.setFaceRegion(landmarks)
+                // Fully automatic quality: measured inference EMA drives
+                // the analysis downscale, checked at most twice a second.
+                val nowMs = SystemClock.uptimeMillis()
+                if (nowMs - lastAdaptiveCheckMs >= 500L) {
+                    lastAdaptiveCheckMs = nowMs
+                    if (adaptiveQuality.onInferenceEma(
+                            landmarkerHelper.inferenceEmaMs, nowMs
+                        )
+                    ) {
+                        frameAnalyzer?.analysisScale = adaptiveQuality.scale
+                        Log.i(
+                            TAG,
+                            "Adaptive quality level ${adaptiveQuality.level} " +
+                                "scale ${adaptiveQuality.scale} " +
+                                "(inference EMA ${landmarkerHelper.inferenceEmaMs}ms)"
+                        )
+                    }
+                }
                 val seen = landmarks != null
                 if (seen != cameraFaceSeen) {
                     cameraFaceSeen = seen
@@ -793,14 +864,9 @@ class MainActivity : ComponentActivity() {
                         AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
                     )
                     .build()
+                // Highest practical preview resolution (4:3 headroom is
+                // what keeps digital zoom sharp instead of upscaled).
                 val preview = Preview.Builder()
-                    .setResolutionSelector(aspectRatioSelector)
-                    .build()
-                    .also { it.surfaceProvider = previewView.surfaceProvider }
-
-                val analysis = ImageAnalysis.Builder()
-                    // Modest analysis resolution is the single biggest speed
-                    // lever: landmarks stay accurate, frames stay cheap.
                     .setResolutionSelector(
                         ResolutionSelector.Builder()
                             .setAspectRatioStrategy(
@@ -808,7 +874,27 @@ class MainActivity : ComponentActivity() {
                             )
                             .setResolutionStrategy(
                                 ResolutionStrategy(
-                                    Size(640, 480),
+                                    Size(1920, 1440),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                )
+                            )
+                            .build()
+                    )
+                    .build()
+                    .also { it.surfaceProvider = previewView.surfaceProvider }
+
+                val analysis = ImageAnalysis.Builder()
+                    // 960x720 analysis for landmark quality at zoom; the
+                    // adaptive controller downscales automatically if the
+                    // measured inference time exceeds the frame budget.
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(
+                                AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                            )
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(960, 720),
                                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                                 )
                             )
@@ -863,6 +949,23 @@ class MainActivity : ComponentActivity() {
                     provider.bindToLifecycle(this, selector, preview, analysis)
                 }
                 cameraStarted = true
+                // Real zoom range of THIS camera (front often caps lower
+                // than back): clamp the desired ratio honestly, apply it,
+                // and mirror the hardware-reported ratio in the pill.
+                val zoomState = camera?.cameraInfo?.zoomState?.value
+                zoomMinRatio = zoomState?.minZoomRatio ?: 1f
+                zoomMaxRatio = zoomState?.maxZoomRatio ?: 1f
+                applyZoom(
+                    ZoomLogic.clampZoom(zoomRatio, zoomMinRatio, zoomMaxRatio),
+                    animate = false
+                )
+                camera?.cameraInfo?.zoomState?.observe(this) { state ->
+                    if (state != null) {
+                        zoomMinRatio = state.minZoomRatio
+                        zoomMaxRatio = state.maxZoomRatio
+                        updateZoomUi(state.zoomRatio)
+                    }
+                }
                 val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
                 if (!hasFlash) torchOn = false
                 torchButton.visibility =
@@ -1102,6 +1205,65 @@ class MainActivity : ComponentActivity() {
     }
 
     /** Composites preview + swapped face and saves it to the gallery. */
+    // --- Zoom ------------------------------------------------------------
+
+    private fun setupZoomControls() {
+        zoomSlider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser || suppressZoomSlider) return
+                applyZoom(
+                    ZoomLogic.sliderToZoom(
+                        progress / 1000f, zoomMinRatio, zoomMaxRatio
+                    ),
+                    animate = false
+                )
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                zoomAnimator?.cancel()
+            }
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        zoomLabel.setOnClickListener {
+            applyZoom(
+                ZoomLogic.doubleTapTarget(zoomRatio, zoomMinRatio, zoomMaxRatio),
+                animate = true
+            )
+        }
+        updateZoomUi(zoomRatio)
+    }
+
+    /** Applies [target] (clamped to the real range), smoothly if asked. */
+    private fun applyZoom(target: Float, animate: Boolean) {
+        val clamped = ZoomLogic.clampZoom(target, zoomMinRatio, zoomMaxRatio)
+        zoomAnimator?.cancel()
+        if (!animate || clamped == zoomRatio) {
+            zoomRatio = clamped
+            camera?.cameraControl?.setZoomRatio(clamped)
+            updateZoomUi(clamped)
+            return
+        }
+        val start = zoomRatio
+        zoomAnimator = ValueAnimator.ofFloat(start, clamped).apply {
+            duration = 220L
+            addUpdateListener { animation ->
+                val ratio = animation.animatedValue as Float
+                zoomRatio = ratio
+                camera?.cameraControl?.setZoomRatio(ratio)
+                updateZoomUi(ratio)
+            }
+            start()
+        }
+    }
+
+    private fun updateZoomUi(ratio: Float) {
+        zoomLabel.text = String.format(Locale.US, "%.1f×", ratio)
+        suppressZoomSlider = true
+        zoomSlider.progress =
+            (ZoomLogic.zoomToSlider(ratio, zoomMinRatio, zoomMaxRatio) * 1000f).toInt()
+        suppressZoomSlider = false
+        zoomSlider.isEnabled = zoomMaxRatio > zoomMinRatio + 0.01f
+    }
+
     private fun captureStill() {
         // Face capture works with or without a swap loaded — she may simply
         // want a photo of the moment.
@@ -1566,7 +1728,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "MainActivity"
-        private const val MAX_PHOTO_DIMENSION = 1024
+        private const val MAX_PHOTO_DIMENSION = 1600
         private const val MIN_FREE_BYTES_FOR_RECORDING = 150L * 1024 * 1024
         private const val PREFS = "live_face_swap"
         private const val PREF_VOICE_PRESET = "voice_preset"

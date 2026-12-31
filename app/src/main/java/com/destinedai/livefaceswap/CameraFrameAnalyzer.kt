@@ -54,6 +54,15 @@ class CameraFrameAnalyzer(
     @Volatile
     private var faceRegion: FloatArray? = null
 
+    /**
+     * Automatic quality step (1.0 / 0.75 / 0.5) driven by measured
+     * inference time. The upright frame handed to MediaPipe (and the
+     * recorder) is scaled by this factor; landmark coordinates are
+     * normalised, so mapping is unaffected.
+     */
+    @Volatile
+    var analysisScale: Float = 1f
+
     fun setFaceRegion(landmarks: FloatArray?) {
         if (landmarks == null || landmarks.size < 4) {
             faceRegion = null
@@ -90,14 +99,34 @@ class CameraFrameAnalyzer(
                 copyWithRowStride(buffer, plane.rowStride, width, height, src)
             }
 
+            // Zoom correctness: CameraX applies the zoom crop to every
+            // use case and reports it as the analysis frame's cropRect,
+            // while the pixel buffer still holds the full frame. Crop to
+            // cropRect BEFORE inference so landmarks are normalised to
+            // the zoomed frame the preview shows; ignoring cropRect
+            // would offset/shrink the mesh at every zoom above 1x.
+            val crop = image.cropRect
+            val cropLeft = crop.left.coerceIn(0, width - 1)
+            val cropTop = crop.top.coerceIn(0, height - 1)
+            val cropWidth = crop.width().coerceIn(1, width - cropLeft)
+            val cropHeight = crop.height().coerceIn(1, height - cropTop)
+
             val rotation = image.imageInfo.rotationDegrees
-            val uprightWidth = if (rotation == 90 || rotation == 270) height else width
-            val uprightHeight = if (rotation == 90 || rotation == 270) width else height
+            val rotatedWidth = if (rotation == 90 || rotation == 270) cropHeight else cropWidth
+            val rotatedHeight = if (rotation == 90 || rotation == 270) cropWidth else cropHeight
+            val scale = analysisScale.coerceIn(0.25f, 1f)
+            val uprightWidth = maxOf(1, (rotatedWidth * scale).toInt())
+            val uprightHeight = maxOf(1, (rotatedHeight * scale).toInt())
             val upright = obtainPoolBitmap(uprightWidth, uprightHeight)
 
             matrix.reset()
-            matrix.postRotate(rotation.toFloat(), width / 2f, height / 2f)
-            matrix.postTranslate((uprightWidth - width) / 2f, (uprightHeight - height) / 2f)
+            matrix.postTranslate(-cropLeft.toFloat(), -cropTop.toFloat())
+            matrix.postRotate(rotation.toFloat(), cropWidth / 2f, cropHeight / 2f)
+            matrix.postTranslate(
+                (rotatedWidth - cropWidth) / 2f,
+                (rotatedHeight - cropHeight) / 2f
+            )
+            if (scale != 1f) matrix.postScale(scale, scale)
             if (isFrontCamera()) {
                 // Mirror to match the front-camera preview (selfie view).
                 matrix.postScale(-1f, 1f, uprightWidth / 2f, uprightHeight / 2f)

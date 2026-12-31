@@ -126,10 +126,10 @@ class ScreenshotMimicTest {
                 tp.color = Color.rgb(176, 84, 92)
                 tc.drawOval(72f, 132f, 108f, 150f, tp)
                 val onLoaded = MainActivity::class.java.getDeclaredMethod(
-                    "onSourceFaceLoaded", Bitmap::class.java
+                    "onSourceFaceLoaded", Bitmap::class.java, FloatArray::class.java
                 )
                 onLoaded.isAccessible = true
-                onLoaded.invoke(activity, thumb)
+                onLoaded.invoke(activity, thumb, null)
                 activity.findViewById<View>(R.id.faceHint).visibility = View.GONE
                 val status = activity.findViewById<TextView>(R.id.statusText)
                 status.setText(R.string.status_face_locked)

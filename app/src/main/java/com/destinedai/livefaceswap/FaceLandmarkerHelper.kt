@@ -85,6 +85,11 @@ class FaceLandmarkerHelper(
     /** Warm-up blank kept alive until close: detectAsync reads it async. */
     private var warmUpBitmap: Bitmap? = null
 
+    /** Exponential moving average of live inference time, for adaptive quality. */
+    @Volatile
+    var inferenceEmaMs: Float = 0f
+        private set
+
     private var inferenceCount = 0L
     private var inferenceTotalMs = 0L
     private var inferenceMaxMs = 0L
@@ -190,6 +195,11 @@ class FaceLandmarkerHelper(
         if (closed) return
         val inferenceMs = SystemClock.uptimeMillis() - result.timestampMs()
         if (inferenceMs in 0..1000) {
+            inferenceEmaMs = if (inferenceEmaMs <= 0f) {
+                inferenceMs.toFloat()
+            } else {
+                inferenceEmaMs + (inferenceMs - inferenceEmaMs) * 0.1f
+            }
             inferenceCount++
             inferenceTotalMs += inferenceMs
             if (inferenceMs > inferenceMaxMs) inferenceMaxMs = inferenceMs

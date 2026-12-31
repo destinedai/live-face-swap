@@ -32,7 +32,7 @@ never leave your device.
 
 ## Features
 
-*Version 1.3.0 — reliability fixes: front-camera mesh rendering, photo recognition that retries instead of rejecting ordinary photos (with approximate-alignment fallback), lower live-tracking latency, clean Natural voice bypass, voice/recording sync fixes, and web/PWA recording + mirroring fixes.*
+*Version 1.4.0 — zoom (pinch, double-tap, slider pill) on front and back cameras with the swap mesh, photo and recording staying aligned at every ratio; fully automatic adaptive quality that holds the frame budget without settings; plus the 1.3.0 reliability fixes (front-camera mesh, photo recognition retries with approximate-alignment fallback, clean Natural voice bypass, voice/recording sync).*
 
 - **Real-time face swap like a camera** — full-screen preview with a clean,
   normal-camera interface: a big round shutter button with **Photo | Video**
@@ -40,6 +40,20 @@ never leave your device.
   thumbnail of your loaded photo), flip camera, and a small icon row on top.
   Everything else — including the voice changer — lives in **Settings**
   (the gear), so nothing covers your face.
+- **Zoom, front and back** — pinch the preview, double-tap (1× ↔ 2×), or
+  drag the zoom pill slider; the label shows the real ratio and zoom is
+  clamped to each camera's actual reported range (front cameras often cap
+  lower — never faked). Transitions animate smoothly, the ratio survives
+  photo/video mode switches and is re-clamped on camera flip. The swapped
+  mesh, captured photo and recorded video stay aligned at every zoom
+  level because analysis crops to the same zoom rectangle the preview
+  shows. Honest note: this is digital (crop) zoom — quality is preserved
+  by high-resolution preview/analysis headroom, not invented detail, so
+  extreme zoom on a low-resolution sensor will soften like any camera app.
+- **Fully automatic speed** — inference time is measured continuously; if
+  it exceeds the 33 ms frame budget the analysis resolution steps down
+  automatically, and steps back up when headroom returns. No settings, no
+  lag queue: stale frames are dropped, never queued.
 - **AI face recognition from your photo** — upload a plain, front-facing photo
   (no filters or effects needed); the app finds and locks onto the face.
   Recognition retries across orientation (including EXIF flip/transpose),

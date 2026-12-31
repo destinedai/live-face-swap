@@ -167,6 +167,41 @@
             android:textColor="@color/on_surface"
             android:textSize="13sp" />
 
+        <!-- Zoom pill: real ratio label + slider, clamped to the bound
+             camera's actual zoom range. Pinch and double-tap on the
+             preview drive the same state. -->
+        <LinearLayout
+            android:id="@+id/zoomPill"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/bg_status_pill"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="14dp"
+            android:paddingTop="4dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="4dp">
+
+            <TextView
+                android:id="@+id/zoomLabel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/action_zoom"
+                android:text="1.0×"
+                android:textColor="#FFFFFF"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <SeekBar
+                android:id="@+id/zoomSlider"
+                android:layout_width="170dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:contentDescription="@string/action_zoom"
+                android:max="1000" />
+        </LinearLayout>
+
         <!-- Photo | Video mode selector. -->
         <LinearLayout
             android:id="@+id/modeSelector"

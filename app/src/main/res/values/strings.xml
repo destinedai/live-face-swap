@@ -53,4 +53,5 @@
     <string name="mode_video">Video</string>
     <string name="settings_swap">Face swap</string>
     <string name="action_change_photo">Change face photo</string>
+    <string name="action_zoom">Zoom</string>
 </resources>

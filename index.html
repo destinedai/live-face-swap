@@ -46,6 +46,9 @@
   #cam { border:0; border-radius:999px; padding:13px 28px; background:#10b981;
     color:#052e22; font-weight:700; font-size:16px; cursor:pointer; }
   #cam:disabled { opacity:.4; }
+  #zoomPill { display:flex; align-items:center; gap:8px; background:rgba(20,20,24,.72);
+    border-radius:999px; padding:6px 14px; color:#fff; font-size:14px; font-weight:700; }
+  #zoomPill input { width:150px; accent-color:#10b981; }
   #modes { display:flex; background:rgba(20,20,24,.72); border-radius:999px; padding:4px 6px; }
   #modes button { border:0; background:none; color:#a1a1aa; font-size:14px;
     padding:6px 16px; cursor:pointer; }
@@ -129,6 +132,10 @@
   <div id="cluster">
     <div id="hint">Tap the face to add a photo</div>
     <button id="cam" disabled>Start camera</button>
+    <div id="zoomPill" class="dimWhileRec">
+      <span id="zoomLabel">1.0×</span>
+      <input id="zoomSlider" type="range" min="0" max="1000" value="0" aria-label="Zoom"/>
+    </div>
     <div id="modes" class="dimWhileRec">
       <button id="modePhoto" aria-label="Photo mode">Photo</button>
       <button id="modeVideo" class="sel" aria-label="Video mode">Video</button>
@@ -238,6 +245,19 @@ function affine(s0,s1,s2,d0,d1,d2){
   return [A([d0.x,d1.x,d2.x]), A([d0.y,d1.y,d2.y]), C([d0.x,d1.x,d2.x]), C([d0.y,d1.y,d2.y]), E([d0.x,d1.x,d2.x]), E([d0.y,d1.y,d2.y])];
 }
 const pt = (lm,w,h)=>({x:lm.x*w, y:lm.y*h});
+// Zoom: centre-crop applied identically to the drawn frame and to the
+// landmark coordinates, so the mesh stays aligned at every ratio on
+// front and back cameras. Canvas crop is used instead of track zoom
+// constraints because track zoom support/alignment varies by browser;
+// one exact path beats two divergent ones. Cap 4x (digital crop).
+let zoomRatio = 1;
+const ZOOM_MAX = 4;
+function setZoom(ratio){
+  zoomRatio = Math.min(ZOOM_MAX, Math.max(1, ratio || 1));
+  document.getElementById("zoomLabel").textContent = zoomRatio.toFixed(1) + "×";
+  const slider = document.getElementById("zoomSlider");
+  slider.value = Math.round(Math.log(zoomRatio) / Math.log(ZOOM_MAX) * 1000);
+}
 
 function signedArea(a,b,c){ return (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x); }
 function dtAlpha(alphaAt30, dtMs){
@@ -262,7 +282,10 @@ function paint(){
   // Mirror is baked into the bitmap (not CSS) so preview, photo and video
   // all show the same orientation the user framed.
   if (mirror) { ctx.translate(w,0); ctx.scale(-1,1); }
-  ctx.drawImage(video,0,0,w,h);
+  const cropW = video.videoWidth / zoomRatio, cropH = video.videoHeight / zoomRatio;
+  ctx.drawImage(video,
+    (video.videoWidth - cropW) / 2, (video.videoHeight - cropH) / 2, cropW, cropH,
+    0, 0, w, h);
   ctx.setTransform(1,0,0,1,0,0);
   if (!swapOn || !srcCanvas || !srcLm || !landmarker) return;
 
@@ -270,7 +293,13 @@ function paint(){
   try {
     const ts = Math.max(nowMs, lastDetectMs+1);
     lastDetectMs = ts;
-    found = landmarker.detectForVideo(video, ts).faceLandmarks[0] || null;
+    const raw = landmarker.detectForVideo(video, ts).faceLandmarks[0] || null;
+    // Map full-frame landmarks into the zoomed crop (exact inverse of
+    // the drawImage crop above).
+    found = raw ? raw.map(p => ({
+      x: (p.x - (0.5 - 0.5 / zoomRatio)) * zoomRatio,
+      y: (p.y - (0.5 - 0.5 / zoomRatio)) * zoomRatio
+    })) : null;
   } catch(e) { found = null; }
   if (!found) {
     // Fade out over ~130ms instead of vanishing in one frame; then forget.
@@ -588,7 +617,7 @@ async function startCamera(){
   const portrait = window.innerHeight >= window.innerWidth;
   const stream = await navigator.mediaDevices.getUserMedia({
     video:{ facingMode,
-      width:{ideal: portrait?720:960}, height:{ideal: portrait?960:720} },
+      width:{ideal: portrait?1080:1440}, height:{ideal: portrait?1440:1080} },
     audio:false });
   video.srcObject = stream; await video.play();
   stream.getVideoTracks().forEach(t=>{
@@ -623,6 +652,35 @@ document.getElementById("flipBtn").onclick = async ()=>{
     }
   }
 };
+document.getElementById("zoomSlider").oninput = (e)=>{
+  setZoom(Math.exp(e.target.value / 1000 * Math.log(ZOOM_MAX)));
+};
+document.getElementById("zoomLabel").onclick = ()=>{
+  setZoom(zoomRatio > 1.05 ? 1 : Math.min(2, ZOOM_MAX));
+};
+// Pinch + double-tap on the preview.
+let pinchStartDist = 0, pinchStartZoom = 1, lastTapMs = 0;
+const stage = document.getElementById("stage");
+stage.addEventListener("touchstart", (e)=>{
+  if (e.touches.length === 2) {
+    pinchStartDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY);
+    pinchStartZoom = zoomRatio;
+  } else if (e.touches.length === 1 && e.target === out) {
+    const now = performance.now();
+    if (now - lastTapMs < 320) setZoom(zoomRatio > 1.05 ? 1 : Math.min(2, ZOOM_MAX));
+    lastTapMs = now;
+  }
+}, {passive:true});
+stage.addEventListener("touchmove", (e)=>{
+  if (e.touches.length === 2 && pinchStartDist > 0) {
+    const dist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY);
+    setZoom(pinchStartZoom * dist / pinchStartDist);
+  }
+}, {passive:true});
 function setSwap(on){
   swapOn = on;
   document.getElementById("swap").classList.toggle("active", on);

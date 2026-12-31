@@ -57,10 +57,10 @@ class ControlsClickThroughTest {
                 // Simulate a recognised photo arriving.
                 val bitmap = Bitmap.createBitmap(200, 240, Bitmap.Config.ARGB_8888)
                 val onLoaded = MainActivity::class.java.getDeclaredMethod(
-                    "onSourceFaceLoaded", Bitmap::class.java
+                    "onSourceFaceLoaded", Bitmap::class.java, FloatArray::class.java
                 )
                 onLoaded.isAccessible = true
-                onLoaded.invoke(activity, bitmap)
+                onLoaded.invoke(activity, bitmap, null)
                 ShadowLooper.runUiThreadTasksIncludingDelayedTasks()
                 assertEquals(
                     View.VISIBLE,
