@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Cloud backup and device-to-device transfer rules (API 31+). The
+     uploaded face photo and its landmarks are excluded from both: your
+     photo never leaves your device (audit C-4). -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="file" path="source_face.png" />
+        <exclude domain="file" path="source_face_landmarks.bin" />
+        <exclude domain="sharedpref" path="live_face_swap.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="file" path="source_face.png" />
+        <exclude domain="file" path="source_face_landmarks.bin" />
+        <exclude domain="sharedpref" path="live_face_swap.xml" />
+    </device-transfer>
+</data-extraction-rules>

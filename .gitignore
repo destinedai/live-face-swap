@@ -18,3 +18,8 @@ app/src/main/assets/face_landmarker.task
 .DS_Store
 
 .kotlin/
+
+# Production signing — never commit keystores or passwords
+keystore.properties
+*.keystore
+*.jks

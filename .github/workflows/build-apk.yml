@@ -38,7 +38,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: LiveFaceSwap-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/debug/
           if-no-files-found: error
 
       # Publish a GitHub Release with the APK attached, on pushes to main.
@@ -52,7 +52,7 @@ jobs:
         run: |
           VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts | head -1)
           TAG="v${VERSION}"
-          cp app/build/outputs/apk/debug/app-debug.apk LiveFaceSwap.apk
+          cp app/build/outputs/apk/debug/*universal*.apk LiveFaceSwap.apk
           cat > release-notes.md <<EOF
           ## Live Face Swap ${TAG}
 
