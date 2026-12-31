@@ -700,7 +700,7 @@ class MainActivity : ComponentActivity() {
                         Environment.DIRECTORY_MUSIC + "/LiveFaceSwap"
                     )
                 }
-                values.put(MediaStore.Audio.Media.IS_PENDING, 1)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) values.put(MediaStore.Audio.Media.IS_PENDING, 1)
                 val uri = contentResolver.insert(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values
                 ) ?: return false
@@ -714,7 +714,7 @@ class MainActivity : ComponentActivity() {
                     throw t
                 }
                 values.clear()
-                values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) values.put(MediaStore.Audio.Media.IS_PENDING, 0)
                 contentResolver.update(uri, values, null, null)
                 true
             } else {
@@ -1005,7 +1005,7 @@ class MainActivity : ComponentActivity() {
                         Environment.DIRECTORY_PICTURES + "/LiveFaceSwap"
                     )
                 }
-                values.put(MediaStore.Images.Media.IS_PENDING, 1)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) values.put(MediaStore.Images.Media.IS_PENDING, 1)
                 val uri = contentResolver.insert(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
                 ) ?: return null
@@ -1019,7 +1019,7 @@ class MainActivity : ComponentActivity() {
                     throw t
                 }
                 values.clear()
-                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) values.put(MediaStore.Images.Media.IS_PENDING, 0)
                 contentResolver.update(uri, values, null, null)
                 uri
             } else {
@@ -1213,7 +1213,7 @@ class MainActivity : ComponentActivity() {
                         MediaStore.Video.Media.RELATIVE_PATH,
                         Environment.DIRECTORY_MOVIES + "/LiveFaceSwap"
                     )
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
                 val uri = contentResolver.insert(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values
@@ -1227,7 +1227,7 @@ class MainActivity : ComponentActivity() {
                     throw t
                 }
                 values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 contentResolver.update(uri, values, null, null)
                 uri
             } else {
