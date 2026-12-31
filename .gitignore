@@ -1,0 +1,20 @@
+# Gradle / Android build output
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.aab
+
+# Downloaded at build time by the downloadFaceModel Gradle task
+# (binary model asset, bundled into the APK; not stored in git)
+app/src/main/assets/face_landmarker.task
+
+# IDE
+.idea/
+*.iml
+
+# OS
+.DS_Store
+
+.kotlin/

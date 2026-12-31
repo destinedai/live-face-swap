@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Launcher icon foreground (108dp canvas, artwork kept inside the 72dp safe
+  zone so circle/squircle masks never clip it):
+  a clean face outline with a mint smile, circled by two swap arrows —
+  "your face, swapped live".
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Swap arrows circling the face -->
+    <path
+        android:pathData="M80,27 A33,33 0 0,1 87,54"
+        android:strokeWidth="5"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+    <path
+        android:pathData="M87,63 L87,50 L76,57 Z"
+        android:fillColor="#10B981" />
+    <path
+        android:pathData="M28,81 A33,33 0 0,1 21,54"
+        android:strokeWidth="5"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+    <path
+        android:pathData="M21,45 L21,58 L32,51 Z"
+        android:fillColor="#10B981" />
+
+    <!-- Face outline -->
+    <path
+        android:pathData="M54,28 C66,28 74,38 74,52 C74,68 64,80 54,80 C44,80 34,68 34,52 C34,38 42,28 54,28 Z"
+        android:strokeWidth="5"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:fillColor="@android:color/transparent" />
+
+    <!-- Eyes -->
+    <path
+        android:pathData="M46,47 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M62,47 m-3.2,0 a3.2,3.2 0 1,0 6.4,0 a3.2,3.2 0 1,0 -6.4,0"
+        android:fillColor="#FFFFFF" />
+
+    <!-- Smile -->
+    <path
+        android:pathData="M45,62 C49,67 59,67 63,62"
+        android:strokeWidth="4.5"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round"
+        android:fillColor="@android:color/transparent" />
+</vector>

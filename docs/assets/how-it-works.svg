@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="240" viewBox="0 0 1200 240" role="img" aria-label="How Live Face Swap works">
+  <rect width="1200" height="240" rx="24" fill="#0b1f2a"/>
+  <g font-family="Segoe UI, Helvetica, Arial, sans-serif" text-anchor="middle">
+    <g>
+      <circle cx="170" cy="92" r="46" fill="#123b3a" stroke="#10b981" stroke-width="3"/>
+      <ellipse cx="170" cy="92" rx="24" ry="31" fill="none" stroke="#ffffff" stroke-width="3"/>
+      <circle cx="161" cy="86" r="3" fill="#ffffff"/><circle cx="179" cy="86" r="3" fill="#ffffff"/>
+      <path d="M160 106 Q170 113 180 106" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round"/>
+      <text x="170" y="178" font-size="21" font-weight="700" fill="#fafafa">1 · Upload a photo</text>
+      <text x="170" y="204" font-size="16" fill="#a1a1aa">clear, front-facing, no filters</text>
+    </g>
+    <path d="M250 92 H360" stroke="#10b981" stroke-width="4" stroke-linecap="round" stroke-dasharray="10 10">
+      <animate attributeName="stroke-dashoffset" values="40;0" dur="1.2s" repeatCount="indefinite"/>
+    </path>
+    <g>
+      <circle cx="470" cy="92" r="46" fill="#123b3a" stroke="#10b981" stroke-width="3">
+        <animate attributeName="r" values="46;50;46" dur="2s" repeatCount="indefinite"/>
+      </circle>
+      <g fill="#34d399">
+        <circle cx="446" cy="66" r="3.5"/><circle cx="470" cy="58" r="3.5"/><circle cx="494" cy="66" r="3.5"/>
+        <circle cx="440" cy="92" r="3.5"/><circle cx="470" cy="92" r="3.5"/><circle cx="500" cy="92" r="3.5"/>
+        <circle cx="450" cy="116" r="3.5"/><circle cx="470" cy="124" r="3.5"/><circle cx="490" cy="116" r="3.5"/>
+      </g>
+      <path d="M446 66 L470 92 L494 66 M440 92 L470 124 L500 92 M446 66 L440 92 L450 116 L470 124 L490 116 L500 92" fill="none" stroke="#34d399" stroke-width="1.6" opacity="0.7"/>
+      <text x="470" y="178" font-size="21" font-weight="700" fill="#fafafa">2 · AI recognises the face</text>
+      <text x="470" y="204" font-size="16" fill="#a1a1aa">478 landmarks, on your phone</text>
+    </g>
+    <path d="M550 92 H660" stroke="#10b981" stroke-width="4" stroke-linecap="round" stroke-dasharray="10 10">
+      <animate attributeName="stroke-dashoffset" values="40;0" dur="1.2s" repeatCount="indefinite"/>
+    </path>
+    <g>
+      <rect x="730" y="38" width="86" height="110" rx="16" fill="#09090b" stroke="#ffffff" stroke-width="3"/>
+      <ellipse cx="773" cy="90" rx="25" ry="33" fill="none" stroke="#34d399" stroke-width="3"/>
+      <circle cx="764" cy="84" r="3" fill="#ffffff"/><circle cx="782" cy="84" r="3" fill="#ffffff"/>
+      <path d="M763 104 Q773 112 783 104" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round">
+        <animate attributeName="d" values="M763 104 Q773 112 783 104;M763 108 Q773 120 783 108;M763 104 Q773 112 783 104" dur="2.4s" repeatCount="indefinite"/>
+      </path>
+      <circle cx="773" cy="134" r="5" fill="#10b981"/>
+      <text x="773" y="178" font-size="21" font-weight="700" fill="#fafafa">3 · Live swap</text>
+      <text x="773" y="204" font-size="16" fill="#a1a1aa">syncs with your movement</text>
+    </g>
+    <path d="M850 92 H940" stroke="#10b981" stroke-width="4" stroke-linecap="round" stroke-dasharray="10 10">
+      <animate attributeName="stroke-dashoffset" values="40;0" dur="1.2s" repeatCount="indefinite"/>
+    </path>
+    <g>
+      <circle cx="1040" cy="92" r="46" fill="#10b981"/>
+      <path d="M1016 92 L1034 110 L1068 72" fill="none" stroke="#052e22" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="1040" y="178" font-size="21" font-weight="700" fill="#fafafa">Capture</text>
+      <text x="1040" y="204" font-size="16" fill="#a1a1aa">save to your gallery</text>
+    </g>
+  </g>
+</svg>
