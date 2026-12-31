@@ -1,8 +1,1 @@
-{
-  "name": "live-face-swap",
-  "private": true,
-  "type": "module",
-  "dependencies": {
-    "@mediapipe/tasks-vision": "0.10.21"
-  }
-}
+{"description":"Browser version of Live Face Swap (the Android app is the main product; see README).","name":"live-face-swap","private":true,"scripts":{"start":"npx serve ."}}

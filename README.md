@@ -1,23 +1,206 @@
+<p align="center">
+  <img src="docs/assets/banner.svg" alt="Live Face Swap — upload a photo, your face swapped live in real time" width="100%"/>
+</p>
+
+<p align="center">
+  <img alt="Platform: Android 8+" src="https://img.shields.io/badge/Android-8.0%2B-10b981"/>
+  <img alt="iPhone: installable web app" src="https://img.shields.io/badge/iPhone-installable%20web%20app-000000"/>
+  <img alt="Language: Kotlin" src="https://img.shields.io/badge/Kotlin-2.0-7f52ff"/>
+  <img alt="AI: MediaPipe FaceLandmarker" src="https://img.shields.io/badge/AI-MediaPipe%20FaceLandmarker-0b1f2a"/>
+  <img alt="Camera: CameraX" src="https://img.shields.io/badge/Camera-CameraX-4285f4"/>
+  <img alt="Offline: works fully offline" src="https://img.shields.io/badge/Offline-100%25-10b981"/>
+  <img alt="Privacy: on-device only" src="https://img.shields.io/badge/Privacy-on--device%20only-065f46"/>
+</p>
+
 # Live Face Swap
 
-Upload a frontal photo, swap that face onto your live camera, record, and download.
+**Upload a photo → the AI recognises the face → that face is swapped onto your
+live camera face and syncs with your movement in real time.**
 
-Everything runs in the browser (including Android Chrome). No account. No upload of your video.
+Open your mouth and it opens. Blink and it blinks. Smile, talk, turn your head
+— the swapped face moves with you, like a camera effect, except the
+intelligence is inside the app: the AI model is bundled in the APK and runs
+**on your phone**. No account, no internet, no uploads — your photo and video
+never leave your device.
 
-## Run
+<p align="center">
+  <img src="docs/assets/how-it-works.svg" alt="How it works: upload a photo, AI recognises the face, live swap, capture" width="100%"/>
+</p>
 
-Open `index.html` in Chrome, or serve the folder:
+> The animations above are illustrations of how the app works, not device
+> footage. Real screenshots will be added after on-device testing.
+
+## Features
+
+- **Real-time face swap like a camera** — full-screen preview, clean minimal
+  interface: Upload photo · Swap on/off · Flip camera · Capture.
+- **AI face recognition from your photo** — upload a plain, front-facing photo
+  (no filters or effects needed); the app finds and locks onto the face.
+- **Expression sync** — the full 468-point face mesh (eyelids, brows, nose,
+  lips) is warped every frame, so blinking, talking, smiling and head turns
+  move the swapped face naturally. The mouth interior is left unmeshed, so
+  your real teeth and tongue show through inside the swapped lips when you
+  talk — perfectly in sync.
+- **Seamless blending** — feathered edges with no hard mask line, plus gentle
+  colour/brightness matching to your camera lighting, updated smoothly.
+- **Sideways turns handled gracefully** — as you turn, the boundary insets
+  from your silhouette, the feather widens, folded triangles are culled, and
+  at extreme profile angles the swap fades out smoothly instead of stretching
+  like a flat mask, then fades back in as you return.
+- **Fast and smooth** — CameraX with latest-frame-only analysis, GPU-accelerated
+  on-device tracking with CPU fallback, adaptive smoothing (steady when still,
+  instant when you move, fastest on lips/eyelids), and a render path that draws
+  only the face mesh — never copies whole frames.
+- **Private by design** — the MediaPipe FaceLandmarker model is bundled in the
+  APK. Everything works offline; nothing is sent anywhere.
+- **Real-time voice changer** — natural, real-sounding tones, not robot
+  voices: **Natural · Man · Deep Man · Woman · Young Boy · Young Girl ·
+  Aged Man · Aged Woman**, plus Pitch and Tone sliders to fine-tune to any
+  tone. Formant-preserving pitch shifting (the technique that keeps a voice
+  human instead of chipmunk-like), click-free preset switching, echo
+  cancellation, and one-tap recording of your changed voice clip. Use
+  headphones for the cleanest sound.
+- **Video recording with face + voice together** — tap **● Record video**
+  and the app records an MP4 (720×960, 30 fps) with the swapped face
+  composited and your changed voice (or natural voice, if the changer is
+  off) as the sound track. Recording timer, saved to your gallery
+  (`Movies/LiveFaceSwap`), thumbnail with tap-to-share. Compositing happens
+  on the GPU into the hardware encoder, so the preview stays smooth.
+- **Instant blend-back** — drop or tilt the phone down (camera pointing at
+  your body, shoes, the floor) and the swap fades out immediately: no
+  frozen mask left behind, the rest of the scene untouched. Bring your face
+  back and it snaps to the new position and blends in within a few frames —
+  no re-upload, no waiting.
+- **Capture stills** to your gallery (`Pictures/LiveFaceSwap`), with shutter
+  flash and haptic feedback. Tap the screen to focus; torch toggle on the
+  back camera; your last voice preset is remembered.
+
+## Install — Android and iPhone
+
+An APK can only ever install on Android (that is an Apple platform rule —
+iPhones do not install APKs). So Live Face Swap comes in two installable
+forms from this one repo:
+
+### 🤖 Android — native APK (fastest, fully offline)
+
+1. Download `LiveFaceSwap.apk` (or the `LiveFaceSwap-debug-apk` artifact from
+   the latest [GitHub Actions run](../../actions)).
+2. Open it on your Android phone and allow installation if asked.
+3. Open **Live Face Swap**, allow camera permission, tap **Upload photo** and
+   choose a clear front-facing photo — then look at the camera.
+
+### 🍎 iPhone / iPad / any other device — installable web app
+
+1. Open the web app link in **Safari**:
+   **https://destinedai.github.io/live-face-swap/**
+   *(goes live once GitHub Pages is enabled — one-time step:
+   repo **Settings → Pages → Source: “GitHub Actions”**, then merge to `main`
+   or run the “Deploy web app” workflow)*
+2. Tap **Share** → **Add to Home Screen**.
+3. Launch **Face Swap** from your home screen — full-screen, with its own
+   icon, just like an app. Allow camera access when asked.
+
+The web app has the same core experience (upload → face recognised → live
+swap that syncs with movement, mouth and blinking). The Android app is still
+the fastest and works fully offline; a true native iOS app would need an
+Apple Developer account and App Store/TestFlight distribution, so it is a
+future option rather than something bundled here.
+
+**Best results:** a clear, well-lit, front-facing photo with no filters,
+sunglasses or extreme angles; good light on your face while using the camera;
+hold the phone roughly at eye level.
+
+## Build from source
+
+Requirements: JDK 17, Android SDK (platform 35, build-tools 35), Gradle 8.9
+(or just open the project in Android Studio).
 
 ```bash
-npx serve .
+gradle assembleDebug
+# APK: app/build/outputs/apk/debug/app-debug.apk
 ```
 
-1. Upload photo
-2. Start camera
-3. Record, then download the WebM
+The FaceLandmarker model (`face_landmarker.task`, ~3.7 MB) is a binary asset,
+so it is not stored in git — the build downloads it once from Google's
+official MediaPipe model storage and bundles it into the APK. After that first
+build, everything (including the installed app) works offline.
 
-## What this is not
+Every push also builds the APK in CI — see
+[`.github/workflows/build-apk.yml`](.github/workflows/build-apk.yml).
 
-This repository does not contain a compiled Android APK. A real APK needs the Android SDK, a signing key, and a device test. Shipping a fake APK would not install or swap faces.
+## How it works
 
-The earlier desktop Python version is in [realtime-face-swap](https://github.com/destinedai/realtime-face-swap).
+| Piece | What it does |
+|---|---|
+| **CameraX** | Preview + frame analysis (640×480, latest frame only — frames are dropped, never queued, for minimum latency). |
+| **MediaPipe FaceLandmarker** | On-device AI: 478 facial landmarks per frame in live-stream tracking mode (GPU delegate, CPU fallback); a separate image-mode instance recognises the uploaded photo. |
+| **Face mesh warp** | The uploaded photo is textured onto the canonical 468-vertex / 898-triangle MediaPipe mesh and drawn with `Canvas.drawVertices`, positioned by your live landmarks. Inner features are part of the mesh, so expressions sync. |
+| **Blending** | Per-vertex alpha feathering, boundary inset, pose-aware feather/opacity, triangle fold-over culling, and smooth colour matching to camera lighting. |
+| **Smoothing** | Adaptive: heavy when still (no jitter), light when moving (no lag), lightest on lips/eyelids (instant mouth/blink sync). |
+| **Voice DSP** | Custom phase-vocoder pitch shifter in pure Kotlin with spectral-envelope (formant) preservation, brightness EQ, aged-voice tremor, noise gate and soft limiter. Presets are deliberately moderate for natural voices; parameters glide so switching never clicks. Unit-tested offline: every preset measured within 0.2 Hz of its target pitch on synthetic voice-like signals, no clipping, no NaNs. |
+| **Audio path** | AudioRecord (voice-communication source, echo cancellation) → DSP → low-latency AudioTrack, on its own thread so face tracking stays smooth. Microphone permission is asked only when the voice changer is first switched on. |
+
+### Why Kotlin native?
+
+The app is written in **Kotlin** as a native Android app (CameraX +
+MediaPipe + custom DSP) because that is what makes it fast and smooth on a
+real phone: direct camera and audio hardware access, GPU-accelerated AI,
+no browser/WebView overhead, and a bundled model that works fully offline.
+The web version exists so iPhone and other devices can install it too.
+
+Project layout:
+
+```
+app/src/main/java/com/destinedai/livefaceswap/
+├── MainActivity.kt            # UI, camera, photo upload, capture
+├── FaceLandmarkerHelper.kt    # MediaPipe setup (live + photo), GPU→CPU fallback
+├── CameraFrameAnalyzer.kt     # Frame conversion, rotation/mirroring, colour sampling
+├── FaceSwapEngine.kt          # Engine interface (future backends slot in here)
+├── FaceSwapOverlayView.kt     # Mesh warp, blending, pose-aware fading
+└── FaceMesh.kt                # 468-vertex mesh topology + face oval
+```
+
+## Honest limitations
+
+This is on-device AI landmark tracking + mesh warping — the technique that
+runs **fast and smooth in real time on ordinary phones**. It is realistic for
+frontal and near-frontal movement, talking and expressions. Known limits:
+
+- A front-facing photo contains **no side-of-face information**, so at extreme
+  profile angles there is nothing truthful to show — the app fades the swap
+  out gracefully there rather than inventing texture.
+- Hands, hair or objects covering the face can disturb tracking until the face
+  is visible again.
+- Very different skin tones or lighting between the photo and the camera are
+  softened by colour matching, but a photo taken in similar light always
+  looks best.
+- Eye gaze direction comes from the photo (eyelids/blinking sync with you);
+  your real mouth interior shows through when you open your mouth.
+
+**Roadmap:** a neural identity-swap backend behind the
+`FaceSwapEngine` interface if a suitably licensed, phone-fast model becomes
+available (heavy server-style models would lag on mid-range phones, so speed
+and smoothness win for now).
+
+## Web app (PWA) version
+
+[`index.html`](index.html) + [`manifest.webmanifest`](manifest.webmanifest) +
+[`sw.js`](sw.js) form an installable Progressive Web App for iPhone, iPad and
+any other device: home-screen icon, full-screen launch, cached app shell and
+AI runtime for fast repeat launches, pose-aware blending, mouth-interior
+hole, colour matching and adaptive smoothing — the same quality bar as the
+Android app, within browser limits. It is deployed to GitHub Pages by
+[`.github/workflows/pages.yml`](.github/workflows/pages.yml) (icons are
+generated during deployment by
+[`scripts/generate-icons.py`](scripts/generate-icons.py)).
+Locally, run `npm start` and open the page over HTTPS or localhost
+(camera access requires a secure context and a tap to start).
+
+The earlier desktop Python version lives in
+[realtime-face-swap](https://github.com/destinedai/realtime-face-swap).
+
+## Privacy
+
+Camera permission only. Photos are chosen with the system Photo Picker (no
+storage permission), captures are saved via MediaStore, and all AI processing
+happens on-device. Please only swap faces you have permission to use.

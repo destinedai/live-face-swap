@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Live Face Swap</string>
+
+    <string name="status_loading_model">Loading face AI…</string>
+    <string name="status_upload_photo">Upload a clear, front-facing photo to begin</string>
+    <string name="status_recognising">Recognising the face in your photo…</string>
+    <string name="status_face_locked">Face recognised ✓ — look at the camera, the swap is live</string>
+    <string name="status_no_face_photo">No face found in that photo. Please choose a clear, front-facing photo with good light and no filters.</string>
+    <string name="status_no_face_camera">Face recognised ✓ — bring your face into the camera view</string>
+    <string name="status_camera_permission">Camera permission is needed for the live swap. Tap “Enable camera” to allow it.</string>
+    <string name="status_model_failed">The face AI could not start on this phone. Please restart the app; if it keeps happening, tell us your phone model.</string>
+    <string name="status_privacy">AI runs on your phone — your photo and video never leave it</string>
+
+    <string name="action_upload">Upload photo</string>
+    <string name="action_swap_on">Swap: On</string>
+    <string name="action_swap_off">Swap: Off</string>
+    <string name="action_flip">Flip camera</string>
+    <string name="action_capture">Capture</string>
+    <string name="action_enable_camera">Enable camera</string>
+
+    <string name="capture_saved">Saved to your gallery (Pictures/LiveFaceSwap)</string>
+    <string name="capture_failed">Could not capture yet — wait for the camera preview, then try again.</string>
+    <string name="upload_first">Upload a photo first, then capture your swapped face.</string>
+    <string name="action_voice">Voice changer</string>
+    <string name="voice_title">Voice changer — real, natural tones</string>
+    <string name="voice_headphones">Tip: use headphones for the cleanest sound and no echo.</string>
+    <string name="voice_pitch">Pitch</string>
+    <string name="voice_tone">Tone</string>
+    <string name="voice_record">Record voice clip</string>
+    <string name="voice_record_stop">Stop &amp; save clip</string>
+    <string name="voice_permission_needed">Microphone permission is needed for the voice changer. Tap Voice changer to allow it.</string>
+    <string name="voice_start_failed">The voice changer could not start on this phone. Please try again; if it keeps happening, tell us your phone model.</string>
+    <string name="voice_clip_saved">Voice clip saved to your music library (Music/LiveFaceSwap)</string>
+    <string name="voice_clip_failed">Could not save the voice clip. Please try again.</string>
+    <string name="voice_on">Voice changer on — pick a tone and speak</string>
+    <string name="voice_off">Voice changer off</string>
+    <string name="action_record_video">●  Record video</string>
+    <string name="action_stop_recording">■  Stop recording</string>
+    <string name="action_torch">Torch</string>
+    <string name="recording_started">Recording — swapped face and voice together</string>
+    <string name="recording_saved">Video saved to your gallery (Movies/LiveFaceSwap)</string>
+    <string name="recording_failed">Recording could not finish. Please try again; if it keeps happening, tell us your phone model.</string>
+    <string name="recording_no_audio">Microphone is off, so this video will have no sound. Allow the microphone to record your voice.</string>
+    <string name="recording_low_storage">Not enough free space to record video. Please free up some storage first.</string>
+    <string name="recording_flip_disabled">Stop recording before flipping the camera.</string>
+    <string name="share_video">Share video</string>
+    <string name="share_photo">Share photo</string>
+</resources>
