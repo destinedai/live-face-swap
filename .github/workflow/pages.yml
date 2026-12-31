@@ -1,0 +1,55 @@
+name: Deploy web app (iPhone + any device)
+
+# Publishes the installable web app (PWA) to GitHub Pages.
+# One-time setup in the repo: Settings → Pages → Source: "GitHub Actions".
+# After that, iPhone users open the Pages URL in Safari and choose
+# Share → Add to Home Screen to install it like an app.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v4
+
+      - name: Generate PWA icons
+        run: |
+          pip install pillow
+          python3 scripts/generate-icons.py
+
+      - name: Stage the web app
+        run: |
+          mkdir -p _site/icons
+          cp index.html manifest.webmanifest sw.js _site/
+          cp icons/icon-192.png icons/icon-512.png \
+             icons/icon-maskable-512.png icons/apple-touch-icon.png _site/icons/
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+        
