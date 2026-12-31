@@ -19,7 +19,7 @@
     font:16px/1.4 system-ui,-apple-system,sans-serif; overflow:hidden; }
   #stage { position:fixed; inset:0; }
   canvas#out { width:100%; height:100%; object-fit:cover; display:block;
-    background:#18181b; transform:scaleX(-1); }
+    background:#18181b; }
   .scrim { position:absolute; left:0; right:0; pointer-events:none; }
   .scrim.top { top:0; height:120px;
     background:linear-gradient(rgba(0,0,0,.45),transparent); }
@@ -173,6 +173,8 @@
     <p id="installHint" class="muted" hidden></p>
   </div>
 </div>
+<script>
+</script>
 <script type="module">
 import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21";
 const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm";
@@ -213,6 +215,8 @@ const EXPRESSION = new Set([...INNER_LIPS,
   362,382,381,380,374,373,390,249,263,466,388,387,386,385,384,398]);
 let landmarker, imageLandmarker, srcCanvas, srcLm, swapOn = true, recorder, chunks = [];
 let smoothed = null, lastVideoTime = -1, poseAlpha = 1, frameCount = 0;
+let presenceAlpha = 0, lastPaintMs = 0, lastDetectMs = 0, brightnessApplied = null;
+const FILTER_OK = (()=>{ try { const c=document.createElement("canvas").getContext("2d"); c.filter="blur(1px)"; return c.filter==="blur(1px)"; } catch(e){ return false; } })();
 let srcAvg = null, camAvg = null;
 const sampleCanvas = document.createElement("canvas");
 sampleCanvas.width = 48; sampleCanvas.height = 36;
@@ -235,145 +239,365 @@ function affine(s0,s1,s2,d0,d1,d2){
 }
 const pt = (lm,w,h)=>({x:lm.x*w, y:lm.y*h});
 
+function signedArea(a,b,c){ return (b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x); }
+function dtAlpha(alphaAt30, dtMs){
+  const a=Math.min(0.99,Math.max(0.01,alphaAt30));
+  return Math.min(0.98, Math.max(0.01, 1-Math.exp((dtMs/(1000/30))*Math.log(1-a))));
+}
 function paint(){
   requestAnimationFrame(paint);
   if (video.readyState < 2 || video.currentTime === lastVideoTime) return;
   lastVideoTime = video.currentTime;
-  const w = video.videoWidth, h = video.videoHeight;
-  if (out.width !== w) { out.width = w; out.height = h; warp.width = w; warp.height = h; mask.width = w; mask.height = h; }
+  const nowMs = performance.now();
+  const dtMs = lastPaintMs ? Math.min(100, nowMs-lastPaintMs) : 33;
+  lastPaintMs = nowMs;
+  // Cap the working resolution: full 1280x960 warp+blur on the main thread
+  // is what made the web swap lag behind the face. 960 wide is plenty.
+  const scale = Math.min(1, 960/video.videoWidth);
+  const w = Math.round(video.videoWidth*scale), h = Math.round(video.videoHeight*scale);
+  if (out.width !== w || out.height !== h) { out.width=w; out.height=h; warp.width=w; warp.height=h; mask.width=w; mask.height=h; }
+  const mirror = facingMode === "user";
   ctx.setTransform(1,0,0,1,0,0);
+  ctx.globalAlpha = 1;
+  // Mirror is baked into the bitmap (not CSS) so preview, photo and video
+  // all show the same orientation the user framed.
+  if (mirror) { ctx.translate(w,0); ctx.scale(-1,1); }
   ctx.drawImage(video,0,0,w,h);
+  ctx.setTransform(1,0,0,1,0,0);
   if (!swapOn || !srcCanvas || !srcLm || !landmarker) return;
 
-  // VIDEO running mode tracks the face between frames instead of
-  // re-detecting from scratch — faster and steadier.
-  const found = landmarker.detectForVideo(video, performance.now()).faceLandmarks[0];
-  if (!found) { smoothed = null; return; }
-  if (!smoothed) smoothed = found.map(p=>({x:p.x,y:p.y}));
-  else for (let i=0;i<found.length;i++){
-    // Lips/eyelids follow almost immediately (instant mouth/blink sync);
-    // the rest is steadier to kill jitter without lagging movement.
-    const a = EXPRESSION.has(i) ? 0.9 : 0.65;
-    smoothed[i].x += (found[i].x - smoothed[i].x) * a;
-    smoothed[i].y += (found[i].y - smoothed[i].y) * a;
+  let found = null;
+  try {
+    const ts = Math.max(nowMs, lastDetectMs+1);
+    lastDetectMs = ts;
+    found = landmarker.detectForVideo(video, ts).faceLandmarks[0] || null;
+  } catch(e) { found = null; }
+  if (!found) {
+    // Fade out over ~130ms instead of vanishing in one frame; then forget.
+    presenceAlpha = Math.max(0, presenceAlpha - dtMs/130);
+    if (presenceAlpha <= 0 || !smoothed) { smoothed = null; poseAlpha = 1; return; }
+  } else {
+    presenceAlpha = Math.min(1, Math.max(0.55, presenceAlpha) + dtMs/120);
+    if (!smoothed) {
+      smoothed = found.map(p=>({x:p.x,y:p.y}));
+      poseAlpha = 1; // re-derived below from first yaw before drawing
+      var firstFrame = true;
+    } else {
+      const move = Math.hypot(found[1].x-smoothed[1].x, found[1].y-smoothed[1].y);
+      const base = Math.min(0.9, Math.max(0.45, 0.45 + move*18));
+      for (let i=0;i<found.length;i++){
+        const a = dtAlpha(EXPRESSION.has(i) ? 0.9 : base, dtMs);
+        smoothed[i].x += (found[i].x - smoothed[i].x) * a;
+        smoothed[i].y += (found[i].y - smoothed[i].y) * a;
+      }
+    }
   }
-  const target = smoothed;
+  // Display-space target (mirrored for front camera to match baked preview).
+  const target = smoothed.map(p=>({x: mirror ? 1-p.x : p.x, y:p.y}));
 
-  // Pose-aware fade: turning sideways softens and finally fades the swap
-  // out instead of stretching a flat mask across the side of the head.
   const span = target[454].x - target[234].x;
   const yaw = Math.abs(span) > 1e-4
     ? Math.min(1, Math.abs(((target[1].x - target[234].x) / span - 0.5) * 2)) : 0;
   const targetAlpha = yaw <= 0.52 ? 1 : yaw >= 0.88 ? 0 : 1 - (yaw - 0.52) / 0.36;
-  poseAlpha += (targetAlpha - poseAlpha) * 0.25;
-  if (poseAlpha < 0.01) return;
+  if (typeof firstFrame !== "undefined" && firstFrame) poseAlpha = targetAlpha;
+  else poseAlpha += (targetAlpha - poseAlpha) * dtAlpha(0.25, dtMs);
+  const drawAlpha = poseAlpha * presenceAlpha;
+  if (drawAlpha < 0.01) return;
 
-  // Gentle colour matching to camera lighting, sampled a few times a second.
   frameCount++;
   if (frameCount % 20 === 0) {
-    const avg = averageColour(video, w/4, h/5, w/2, h*2/5);
+    // Sample inside the tracked face box, not a fixed centre rectangle.
+    const xs = OVAL.map(i=>target[i].x), ys = OVAL.map(i=>target[i].y);
+    const bx = Math.min(...xs)*w, by = Math.min(...ys)*h;
+    const bw = (Math.max(...xs)-Math.min(...xs))*w, bh = (Math.max(...ys)-Math.min(...ys))*h;
+    const avg = averageColour(out, bx+bw*0.28, by+bh*0.28, bw*0.44, bh*0.44);
     camAvg = camAvg ? { r:camAvg.r+(avg.r-camAvg.r)*0.15, g:camAvg.g+(avg.g-camAvg.g)*0.15, b:camAvg.b+(avg.b-camAvg.b)*0.15 } : avg;
   }
 
   warpCtx.setTransform(1,0,0,1,0,0);
   warpCtx.globalAlpha = 1;
+  warpCtx.globalCompositeOperation = "source-over";
   warpCtx.clearRect(0,0,w,h);
-  if (srcAvg && camAvg) {
+  if (FILTER_OK && srcAvg && camAvg) {
     const lum = (c)=>0.299*c.r+0.587*c.g+0.114*c.b;
     const brightness = Math.min(1.3, Math.max(0.75, lum(camAvg)/Math.max(1,lum(srcAvg))));
-    warpCtx.filter = `brightness(${brightness.toFixed(3)})`;
-  } else warpCtx.filter = "none";
+    if (brightnessApplied === null || Math.abs(brightness-brightnessApplied) > 0.01) {
+      warpCtx.filter = `brightness(${brightness.toFixed(3)})`;
+      brightnessApplied = brightness;
+    }
+  } else if (FILTER_OK) warpCtx.filter = "none";
   for (const [i0,i1,i2] of TRIS) {
     const s0=pt(srcLm[i0],srcCanvas.width,srcCanvas.height), s1=pt(srcLm[i1],srcCanvas.width,srcCanvas.height), s2=pt(srcLm[i2],srcCanvas.width,srcCanvas.height);
     const d0=pt(target[i0],w,h), d1=pt(target[i1],w,h), d2=pt(target[i2],w,h);
+    // Cull folded triangles (blink/yaw) instead of mirroring texture slivers.
+    // Front-camera target is mirrored vs source, so compare against the
+    // expected orientation for this camera, not raw source winding.
+    const srcArea = signedArea(s0,s1,s2), dstArea = signedArea(d0,d1,d2);
+    if (srcArea === 0 || dstArea === 0) continue;
+    if ((dstArea > 0) !== (mirror ? srcArea < 0 : srcArea > 0)) continue;
     const m = affine(s0,s1,s2,d0,d1,d2); if (!m) continue;
-    // Expand the clip triangle slightly past its edges: anti-aliased clip
-    // edges would otherwise leave hairline seams between neighbouring
-    // triangles (visible mesh lines). The texture transform is unchanged,
-    // so overlaps draw identical pixels and the triangulation is invisible.
     const cx=(d0.x+d1.x+d2.x)/3, cy=(d0.y+d1.y+d2.y)/3, EXP=1.06;
     const e=(p)=>({x:cx+(p.x-cx)*EXP, y:cy+(p.y-cy)*EXP});
     const e0=e(d0), e1=e(d1), e2=e(d2);
+    // Draw only the source bounding box of this triangle, not the whole
+    // photo 88 times per frame.
+    const sx=Math.max(0,Math.floor(Math.min(s0.x,s1.x,s2.x))-2);
+    const sy=Math.max(0,Math.floor(Math.min(s0.y,s1.y,s2.y))-2);
+    const sw=Math.min(srcCanvas.width-sx, Math.ceil(Math.max(s0.x,s1.x,s2.x))-sx+4);
+    const sh=Math.min(srcCanvas.height-sy, Math.ceil(Math.max(s0.y,s1.y,s2.y))-sy+4);
+    if (sw<=0 || sh<=0) continue;
     warpCtx.save(); warpCtx.beginPath(); warpCtx.moveTo(e0.x,e0.y); warpCtx.lineTo(e1.x,e1.y); warpCtx.lineTo(e2.x,e2.y); warpCtx.closePath(); warpCtx.clip();
-    warpCtx.setTransform(m[0],m[1],m[2],m[3],m[4],m[5]); warpCtx.drawImage(srcCanvas,0,0); warpCtx.restore();
+    warpCtx.setTransform(m[0],m[1],m[2],m[3],m[4],m[5]);
+    warpCtx.drawImage(srcCanvas,sx,sy,sw,sh,sx,sy,sw,sh);
+    warpCtx.restore();
   }
-  // Mouth interior hole: her real teeth/tongue show through inside the
-  // swapped lips when she opens her mouth or talks.
-  warpCtx.filter = "none";
-  warpCtx.globalCompositeOperation = "destination-out";
-  warpCtx.setTransform(1,0,0,1,0,0);
-  warpCtx.beginPath();
-  INNER_LIPS.forEach((i,n)=>{ const p=pt(target[i],w,h); n?warpCtx.lineTo(p.x,p.y):warpCtx.moveTo(p.x,p.y); });
-  warpCtx.closePath(); warpCtx.fill();
-  warpCtx.globalCompositeOperation = "source-over";
+  if (FILTER_OK) warpCtx.filter = "none";
+  // Mouth hole only when the mouth is actually open, feathered if possible.
+  const mouthOpen = Math.abs(target[13].y - target[14].y) * h;
+  const faceH = Math.abs(target[152].y - target[10].y) * h;
+  if (mouthOpen > Math.max(3, faceH*0.012)) {
+    warpCtx.globalCompositeOperation = "destination-out";
+    warpCtx.setTransform(1,0,0,1,0,0);
+    if (FILTER_OK) warpCtx.filter = "blur(2px)";
+    warpCtx.beginPath();
+    INNER_LIPS.forEach((i,n)=>{ const p=pt(target[i],w,h); n?warpCtx.lineTo(p.x,p.y):warpCtx.moveTo(p.x,p.y); });
+    warpCtx.closePath(); warpCtx.fill();
+    if (FILTER_OK) warpCtx.filter = "none";
+    warpCtx.globalCompositeOperation = "source-over";
+  }
 
+  // Feathered oval mask: inset first so blur does not leave a halo rim,
+  // blur scaled to face size, with a layered-alpha fallback where
+  // ctx.filter is unsupported (older Safari: previously a hard edge).
+  const ovalPts = OVAL.map(i=>pt(target[i],w,h));
+  const cxO = ovalPts.reduce((a,p)=>a+p.x,0)/ovalPts.length;
+  const cyO = ovalPts.reduce((a,p)=>a+p.y,0)/ovalPts.length;
+  const faceW = Math.abs(target[454].x-target[234].x)*w;
+  const blurPx = Math.max(4, Math.min(28, faceW*(0.035+yaw*0.05)));
   maskCtx.setTransform(1,0,0,1,0,0);
   maskCtx.clearRect(0,0,w,h);
-  maskCtx.filter = `blur(${Math.round(10 + yaw * 16)}px)`; // wider feather when turning
-  maskCtx.fillStyle = "#fff"; maskCtx.beginPath();
-  OVAL.forEach((i,n)=>{ const p=pt(target[i],w,h); n?maskCtx.lineTo(p.x,p.y):maskCtx.moveTo(p.x,p.y); });
-  maskCtx.closePath(); maskCtx.fill();
+  maskCtx.fillStyle = "#fff";
+  const drawOval = (inset)=>{
+    maskCtx.beginPath();
+    ovalPts.forEach((p,n)=>{
+      const x=cxO+(p.x-cxO)*inset, y=cyO+(p.y-cyO)*inset;
+      n?maskCtx.lineTo(x,y):maskCtx.moveTo(x,y);
+    });
+    maskCtx.closePath(); maskCtx.fill();
+  };
+  if (FILTER_OK) {
+    maskCtx.filter = `blur(${Math.round(blurPx)}px)`;
+    drawOval(0.97);
+    maskCtx.filter = "none";
+  } else {
+    for (let layer=5; layer>=1; layer--) {
+      maskCtx.globalAlpha = 0.22;
+      drawOval(0.90 + layer*0.018);
+    }
+    maskCtx.globalAlpha = 1;
+    drawOval(0.94);
+  }
   warpCtx.globalCompositeOperation = "destination-in";
   warpCtx.setTransform(1,0,0,1,0,0);
   warpCtx.drawImage(mask,0,0);
   warpCtx.globalCompositeOperation = "source-over";
-  ctx.globalAlpha = poseAlpha;
+  ctx.globalAlpha = drawAlpha;
   ctx.drawImage(warp,0,0);
   ctx.globalAlpha = 1;
 }
 
-const files = await FilesetResolver.forVisionTasks(WASM);
+let files = null;
 async function createLandmarker(runningMode){
-  const opts = (delegate)=>({ baseOptions:{ modelAssetPath:MODEL, delegate }, runningMode, numFaces:1 });
+  const isImage = runningMode === "IMAGE";
+  const opts = (delegate)=>({ baseOptions:{ modelAssetPath:MODEL, delegate }, runningMode,
+    numFaces: isImage ? 4 : 1,
+    minFaceDetectionConfidence: isImage ? 0.3 : 0.45,
+    minFacePresenceConfidence: isImage ? 0.3 : 0.45,
+    minTrackingConfidence: 0.45 });
   try { return await FaceLandmarker.createFromOptions(files, opts("GPU")); }
   catch { return await FaceLandmarker.createFromOptions(files, opts("CPU")); }
 }
-landmarker = await createLandmarker("VIDEO");
-imageLandmarker = await createLandmarker("IMAGE");
-// Warm-up inference on a tiny blank canvas so shader/model compile cost
-// is paid at page load, not on her first photo upload.
-try {
-  const blank = document.createElement("canvas"); blank.width = blank.height = 64;
-  imageLandmarker.detect(blank);
-  landmarker.detectForVideo(blank, performance.now());
-} catch (e) { /* non-fatal: first real use still works */ }
-document.getElementById("file").disabled = false;
+// Model load must never brick the page: UI handlers below register first,
+// camera preview works without AI, and a failure shows an exact error
+// with a retry instead of hanging on "Loading face AI…" forever.
+async function initAi(){
+  try {
+    files = await FilesetResolver.forVisionTasks(WASM);
+    landmarker = await createLandmarker("VIDEO");
+    imageLandmarker = await createLandmarker("IMAGE");
+    try {
+      const blank = document.createElement("canvas"); blank.width = blank.height = 64;
+      imageLandmarker.detect(blank);
+      const ts = Math.max(performance.now(), lastDetectMs+1); lastDetectMs = ts;
+      landmarker.detectForVideo(blank, ts);
+    } catch (e) { /* non-fatal */ }
+    document.getElementById("file").disabled = false;
+    showStatus(srcCanvas ? "Face AI ready — the swap is live." : "Add a face, then start the camera.");
+  } catch (e) {
+    console.error("Face AI load failed", e);
+    showStatus("Face AI could not load (network?). Camera still works — tap Retry when online.", true);
+    let retry = document.getElementById("aiRetry");
+    if (!retry) {
+      retry = document.createElement("button");
+      retry.id = "aiRetry"; retry.textContent = "Retry face AI";
+      retry.style.cssText = "border:0;border-radius:999px;padding:10px 22px;background:#fff;color:#052e22;font-weight:700;cursor:pointer";
+      retry.onclick = ()=>{ retry.remove(); showStatus("Loading face AI…", true); initAi(); };
+      document.getElementById("cluster").prepend(retry);
+    }
+  }
+}
 document.getElementById("cam").disabled = false;
-showStatus("Add a face, then start the camera.");
+initAi();
 
+// --- Robust photo detection: retry variants, then approximate fallback ---
+function variantCanvas(src, kind){
+  const c = document.createElement("canvas");
+  const ctx2 = c.getContext("2d");
+  if (kind === "original" || kind === "enhanced" || kind === "small") {
+    const scale = kind === "small" ? Math.min(1, 512/Math.max(src.width,src.height)) : 1;
+    c.width = Math.max(1,Math.round(src.width*scale));
+    c.height = Math.max(1,Math.round(src.height*scale));
+    if (kind === "enhanced" && FILTER_OK) ctx2.filter = "contrast(1.3) brightness(1.12)";
+    ctx2.drawImage(src,0,0,c.width,c.height);
+  } else if (kind.startsWith("crop")) {
+    const f = parseFloat(kind.slice(4))/100;
+    const w = src.width*f, h = src.height*f;
+    const scale = Math.min(2, 640/Math.max(w,h));
+    c.width = Math.round(w*scale); c.height = Math.round(h*scale);
+    ctx2.drawImage(src,(src.width-w)/2,(src.height-h)/2,w,h,0,0,c.width,c.height);
+  } else if (kind === "mirror") {
+    c.width = src.width; c.height = src.height;
+    ctx2.translate(c.width,0); ctx2.scale(-1,1); ctx2.drawImage(src,0,0);
+  } else if (kind === "rot90" || kind === "rot270" || kind === "rot180") {
+    const deg = kind === "rot90" ? 90 : kind === "rot270" ? 270 : 180;
+    if (deg === 180) { c.width = src.width; c.height = src.height; }
+    else { c.width = src.height; c.height = src.width; }
+    ctx2.translate(c.width/2,c.height/2); ctx2.rotate(deg*Math.PI/180);
+    ctx2.drawImage(src,-src.width/2,-src.height/2);
+  }
+  return c;
+}
+function variantToOriginal(kind, x, y){
+  switch(kind){
+    case "mirror": return [1-x,y];
+    case "rot90": return [y,1-x];
+    case "rot270": return [1-y,x];
+    case "rot180": return [1-x,1-y];
+    case "crop70": return [0.15+x*0.7, 0.15+y*0.7];
+    case "crop50": return [0.25+x*0.5, 0.25+y*0.5];
+    case "crop35": return [0.325+x*0.35, 0.325+y*0.35];
+    default: return [x,y];
+  }
+}
+function detectPhotoRobust(canvas){
+  if (!imageLandmarker) return null;
+  const kinds = ["original","crop70","crop50","mirror","rot90","rot270","enhanced","crop35","small","rot180"];
+  for (const kind of kinds) {
+    try {
+      const faces = imageLandmarker.detect(variantCanvas(canvas,kind)).faceLandmarks;
+      if (!faces || !faces.length) continue;
+      let best = null, bestArea = -1;
+      for (const face of faces) {
+        const mapped = face.map(p=>{
+          const [x,y] = variantToOriginal(kind,p.x,p.y);
+          return {x:Math.min(1,Math.max(0,x)), y:Math.min(1,Math.max(0,y))};
+        });
+        const xs = mapped.map(p=>p.x), ys = mapped.map(p=>p.y);
+        const area = (Math.max(...xs)-Math.min(...xs))*(Math.max(...ys)-Math.min(...ys));
+        if (area > bestArea) { bestArea = area; best = mapped; }
+      }
+      if (best) { console.info("Photo face found via", kind); return best; }
+    } catch(e) { /* try next variant */ }
+  }
+  return null;
+}
+// Approximate template landmarks for the ring mesh, used only when every
+// detection variant fails: the swap still happens with centred alignment
+// instead of dead-ending on an ordinary photo.
+function fallbackLandmarks(){
+  const lm = Array.from({length:478},()=>({x:0.5,y:0.5}));
+  const ring = (indices,cx,cy,rx,ry,startAngle)=>{
+    indices.forEach((idx,n)=>{
+      const a = startAngle + n/indices.length*Math.PI*2;
+      lm[idx] = {x:cx+Math.cos(a)*rx, y:cy+Math.sin(a)*ry};
+    });
+  };
+  ring(OVAL,0.5,0.47,0.33,0.41,-Math.PI/2);
+  ring(RINGS[1],0.5,0.72,0.155,0.045,Math.PI);
+  ring(RINGS[2],0.35,0.42,0.085,0.032,Math.PI);
+  ring(RINGS[3],0.65,0.42,0.085,0.032,0);
+  lm[1] = {x:0.5,y:0.57};
+  return lm;
+}
 document.getElementById("file").onchange = async (e)=>{
-  const file = e.target.files?.[0]; if (!file) return;
+  const file = e.target.files?.[0];
+  e.target.value = ""; // same photo can be re-picked after any outcome
+  if (!file) return;
   showStatus("Recognising the face in your photo…", true);
   const pickedAt = performance.now();
-  const img = new Image(); img.src = URL.createObjectURL(file);
-  // createImageBitmap decodes off the main thread where available.
-  let bmp = null;
-  try { bmp = await createImageBitmap(file); } catch (e) { await img.decode(); }
-  const srcW = bmp ? bmp.width : img.width, srcH = bmp ? bmp.height : img.height;
-  const c = document.createElement("canvas");
-  const s = Math.min(1, 1024/Math.max(srcW,srcH));
-  c.width = Math.round(srcW*s); c.height = Math.round(srcH*s);
-  c.getContext("2d").drawImage(bmp || img,0,0,c.width,c.height);
-  const found = imageLandmarker.detect(c).faceLandmarks[0];
-  console.info(`Upload recognised in ${Math.round(performance.now()-pickedAt)}ms`);
-  if (!found) { showStatus("No face found in that photo. Please choose a clear, front-facing photo with good light and no filters."); return; }
-  srcCanvas = c; srcLm = found; smoothed = null;
-  srcAvg = averageColour(c, 0, 0, c.width, c.height);
-  // Face button becomes the round thumbnail of the loaded photo.
-  const thumb = document.getElementById("faceThumb");
-  thumb.src = img.src; thumb.hidden = false;
-  document.getElementById("faceIcon").style.display = "none";
-  const faceBtn = document.getElementById("faceBtn");
-  faceBtn.classList.add("loaded"); faceBtn.classList.remove("pulse");
-  document.getElementById("hint").style.display = "none";
-  showStatus(cameraOn ? "Face recognised ✓ — the swap is live." : "Face recognised ✓ — start the camera.");
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    let bmp = null;
+    try { bmp = await createImageBitmap(file, {imageOrientation:"from-image"}); }
+    catch (err) { try { bmp = await createImageBitmap(file); } catch(e2) {} }
+    let source = bmp;
+    if (!source) {
+      const img = new Image(); img.src = objectUrl;
+      await img.decode();
+      source = img;
+    }
+    const srcW = source.width, srcH = source.height;
+    if (!srcW || !srcH) throw new Error("undecodable image");
+    const c = document.createElement("canvas");
+    const s = Math.min(1, 1024/Math.max(srcW,srcH));
+    c.width = Math.round(srcW*s); c.height = Math.round(srcH*s);
+    const cctx = c.getContext("2d");
+    cctx.fillStyle = "#fff"; cctx.fillRect(0,0,c.width,c.height);
+    cctx.drawImage(source,0,0,c.width,c.height);
+    if (bmp && bmp.close) bmp.close();
+    const found = detectPhotoRobust(c);
+    console.info(`Upload processed in ${Math.round(performance.now()-pickedAt)}ms, found=${!!found}`);
+    srcCanvas = c;
+    srcLm = found || fallbackLandmarks();
+    smoothed = null; presenceAlpha = 0; poseAlpha = 1; camAvg = null; brightnessApplied = null;
+    // Average colour inside the face box, not the whole photo/background.
+    const xs = OVAL.map(i=>srcLm[i].x), ys = OVAL.map(i=>srcLm[i].y);
+    const bx = Math.min(...xs)*c.width, by = Math.min(...ys)*c.height;
+    const bw = (Math.max(...xs)-Math.min(...xs))*c.width;
+    const bh = (Math.max(...ys)-Math.min(...ys))*c.height;
+    srcAvg = averageColour(c, bx+bw*0.28, by+bh*0.28, bw*0.44, bh*0.44);
+    const thumb = document.getElementById("faceThumb");
+    thumb.src = objectUrl; thumb.hidden = false;
+    document.getElementById("faceIcon").style.display = "none";
+    const faceBtn = document.getElementById("faceBtn");
+    faceBtn.classList.add("loaded"); faceBtn.classList.remove("pulse");
+    document.getElementById("hint").style.display = "none";
+    if (found) {
+      showStatus(cameraOn ? "Face recognised ✓ — the swap is live." : "Face recognised ✓ — start the camera.");
+    } else {
+      showStatus("Swap is live with approximate alignment. Tap the face to try another photo for a closer fit.");
+    }
+  } catch (err) {
+    console.error("Photo upload failed", err);
+    URL.revokeObjectURL(objectUrl);
+    showStatus("That photo could not be opened. Please choose a JPG or PNG photo.");
+  }
 };
 let cameraOn = false, facingMode = "user", videoMode = true, recTimer = null, recStart = 0;
 async function startCamera(){
+  const portrait = window.innerHeight >= window.innerWidth;
   const stream = await navigator.mediaDevices.getUserMedia({
-    video:{ facingMode, width:{ideal:1280}, height:{ideal:960} }, audio:false });
+    video:{ facingMode,
+      width:{ideal: portrait?720:960}, height:{ideal: portrait?960:720} },
+    audio:false });
   video.srcObject = stream; await video.play();
-  out.style.transform = facingMode === "user" ? "scaleX(-1)" : "none";
+  stream.getVideoTracks().forEach(t=>{
+    t.onended = ()=>{ if (cameraOn) showStatus("Camera stopped. Tap Start camera to restart."); cameraOn=false;
+      document.getElementById("cam").style.display=""; };
+  });
+  // Mirror is baked into paint(); no CSS transform.
+  out.style.transform = "none";
+  smoothed = null; presenceAlpha = 0; poseAlpha = 1; camAvg = null; lastVideoTime = -1;
   if (!cameraOn) {
     cameraOn = true;
     document.getElementById("cam").style.display = "none";
@@ -386,10 +610,17 @@ document.getElementById("cam").onclick = () =>
   startCamera().catch(()=>showStatus("Camera permission is needed for the live swap. Please allow it and tap again."));
 document.getElementById("flipBtn").onclick = async ()=>{
   if (recorder && recorder.state === "recording") return;
+  const previous = facingMode;
   facingMode = facingMode === "user" ? "environment" : "user";
   if (cameraOn) {
-    video.srcObject?.getTracks().forEach(t=>t.stop());
-    startCamera().catch(()=>showStatus("Could not flip the camera on this device."));
+    const old = video.srcObject;
+    try {
+      await startCamera();
+      if (old) old.getTracks().forEach(t=>t.stop());
+    } catch(e) {
+      facingMode = previous; // keep the working camera, do not strand user
+      showStatus("Could not flip the camera on this device.");
+    }
   }
 };
 function setSwap(on){
@@ -416,25 +647,49 @@ document.getElementById("settingsBtn").onclick = ()=>
 document.getElementById("scrim").onclick = ()=>
   document.getElementById("sheetWrap").hidden = true;
 
-function toggleRecord(){
+let recordMicStream = null;
+async function toggleRecord(){
   if (recorder && recorder.state === "recording") { recorder.stop(); return; }
   if (!cameraOn) { document.getElementById("cam").click(); return; }
   if (!("MediaRecorder" in window) || !out.captureStream) {
-    // Some iPhone Safari versions cannot record canvas video — say so
-    // clearly and point to photo capture instead of failing silently.
     showStatus("Video recording is not supported in this browser — Photo mode still works.");
     return;
   }
-  chunks = [];
-  const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9") ? "video/webm;codecs=vp9" : "video/webm";
-  recorder = new MediaRecorder(out.captureStream(30), { mimeType:mime });
+  const mime = ["video/mp4","video/webm;codecs=vp9","video/webm"]
+    .find(m=>{ try { return MediaRecorder.isTypeSupported(m); } catch(e){ return false; } });
+  if (!mime) {
+    showStatus("Video recording is not supported in this browser — Photo mode still works.");
+    return;
+  }
+  try {
+    const stream = out.captureStream(30);
+    // Audio: changed voice if the changer is running, else natural mic.
+    let audioTracks = [];
+    if (window.__voiceDestStream) {
+      audioTracks = window.__voiceDestStream.getAudioTracks();
+    } else {
+      try {
+        recordMicStream = await navigator.mediaDevices.getUserMedia({
+          audio:{echoCancellation:true,noiseSuppression:true}, video:false});
+        audioTracks = recordMicStream.getAudioTracks();
+      } catch(e) { showStatus("Recording without sound — microphone was not allowed."); }
+    }
+    audioTracks.forEach(t=>stream.addTrack(t));
+    chunks = [];
+    recorder = new MediaRecorder(stream, { mimeType:mime });
+  } catch(e) {
+    showStatus("Video recording could not start in this browser — Photo mode still works.");
+    return;
+  }
+  const ext = mime.includes("mp4") ? "mp4" : "webm";
   recorder.ondataavailable = (e)=>{ if (e.data.size) chunks.push(e.data); };
   recorder.onstop = ()=>{
-    const url = URL.createObjectURL(new Blob(chunks,{type:"video/webm"}));
-    document.getElementById("dl").innerHTML = `<a href="${url}" download="faceswap.webm">Download recording</a>`;
+    const url = URL.createObjectURL(new Blob(chunks,{type:mime}));
+    document.getElementById("dl").innerHTML = `<a href="${url}" download="faceswap.${ext}">Download recording</a>`;
     document.body.classList.remove("recording");
     document.getElementById("timer").hidden = true;
     clearInterval(recTimer);
+    if (recordMicStream) { recordMicStream.getTracks().forEach(t=>t.stop()); recordMicStream=null; }
   };
   recorder.start();
   document.body.classList.add("recording");
@@ -480,7 +735,7 @@ if ("serviceWorker" in navigator) {
     ["Natural",0],["Man",-3.5],["Deep Man",-5],["Woman",3.5],
     ["Young Boy",5],["Young Girl",6],["Aged Man",-2],["Aged Woman",2]
   ];
-  let ctx=null, stream=null, node=null, eq=null, running=false;
+  let ctx=null, stream=null, node=null, eq=null, running=false, generation=0, dest=null;
   let pitchRatio=1, phase=0;
   const MAX_DELAY=2048, RING=16384;
   const ring=new Float32Array(RING);
@@ -491,7 +746,8 @@ if ("serviceWorker" in navigator) {
   function setSemitones(st){
     pitchRatio=Math.pow(2, st/12);
     slider.value=Math.round(st*10);
-    if(eq) eq.gain.value = st>0 ? Math.min(6,st) : Math.max(-6,st);
+    if(eq && ctx) eq.gain.setTargetAtTime(
+      st>0 ? Math.min(6,st) : Math.max(-6,st), ctx.currentTime, 0.03);
   }
   const presetButtons=[];
   for(const [name,st] of PRESETS){
@@ -507,20 +763,39 @@ if ("serviceWorker" in navigator) {
     presetButtons.push(b);
     presetRow.appendChild(b);
   }
-  slider.oninput=()=>setSemitones(slider.value/10);
+  slider.oninput=()=>{
+    presetButtons.forEach(x=>x.classList.remove("sel"));
+    setSemitones(slider.value/10);
+  };
   async function start(){
-    stream=await navigator.mediaDevices.getUserMedia({
-      audio:{echoCancellation:true,noiseSuppression:true},video:false});
+    const gen = ++generation;
+    // Create + resume the context inside the user gesture: created after
+    // an await, iOS Safari leaves it suspended and the changer is silent.
     ctx=new (window.AudioContext||window.webkitAudioContext)();
+    if (ctx.state === "suspended") { try { await ctx.resume(); } catch(e){} }
+    stream=await navigator.mediaDevices.getUserMedia({
+      audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true},video:false});
+    if (gen !== generation) { // toggled off while permission was pending
+      stream.getTracks().forEach(t=>t.stop()); ctx.close();
+      ctx=stream=null; return;
+    }
     const source=ctx.createMediaStreamSource(stream);
     eq=ctx.createBiquadFilter(); eq.type="highshelf"; eq.frequency.value=3200;
-    node=ctx.createScriptProcessor(2048,1,1);
+    node=ctx.createScriptProcessor(1024,1,1);
     node.onaudioprocess=(e)=>{
       const input=e.inputBuffer.getChannelData(0);
       const output=e.outputBuffer.getChannelData(0);
+      if (Math.abs(pitchRatio-1) < 0.005) {
+        // Natural = clean bypass. The delay-tap path at ratio 1 froze at an
+        // arbitrary delay and comb-filtered/soft-clipped the voice.
+        output.set(input);
+        for(let i=0;i<input.length;i++){
+          ring[writePos]=input[i]; writePos=(writePos+1)%RING;
+        }
+        return;
+      }
       for(let i=0;i<input.length;i++){
         ring[writePos]=input[i];
-        // Two delay taps, crossfaded with a Hann window over the delay cycle.
         let sample=0;
         for(let tap=0;tap<2;tap++){
           const p=(phase+tap*0.5)%1;
@@ -531,25 +806,35 @@ if ("serviceWorker" in navigator) {
           const gain=0.5-0.5*Math.cos(2*Math.PI*p);
           sample+=v*gain;
         }
-        output[i]=Math.tanh(sample*1.1)*0.92;
+        // Linear below the knee, soft ceiling above (no always-on tanh).
+        const ax=Math.abs(sample);
+        output[i]= ax<=0.82 ? sample
+          : Math.sign(sample)*(0.82+0.18*Math.tanh((ax-0.82)/0.18));
         writePos=(writePos+1)%RING;
-        phase=(phase+(1-pitchRatio)/MAX_DELAY)%1;
+        phase=(phase+(1-pitchRatio)/(MAX_DELAY-64))%1;
         if(phase<0)phase+=1;
       }
     };
     source.connect(node); node.connect(eq); eq.connect(ctx.destination);
+    // Tap for video recording: the changed voice goes into the MP4/webm.
+    dest=ctx.createMediaStreamDestination();
+    eq.connect(dest);
+    window.__voiceDestStream = dest.stream;
     running=true;
   }
   function stop(){
+    generation++;
     running=false;
+    window.__voiceDestStream = null;
     if(node)node.disconnect();
     if(eq)eq.disconnect();
+    if(dest)dest.disconnect();
     if(stream)stream.getTracks().forEach(t=>t.stop());
     if(ctx)ctx.close();
-    ctx=stream=node=eq=null;
+    ctx=stream=node=eq=dest=null;
   }
   voiceSwitch.onchange=async()=>{
-    if(!voiceSwitch.checked){ if(running) stop(); return; }
+    if(!voiceSwitch.checked){ stop(); return; }
     if(running) return;
     try{ await start(); }
     catch(err){

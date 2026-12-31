@@ -30,6 +30,12 @@ interface FaceSwapEngine {
     fun setSource(bitmap: Bitmap, landmarks: FloatArray, averageColor: Int)
 
     /**
+     * Locks in a photo whose face could not be recognised, with approximate
+     * centred alignment, so the swap still happens instead of dead-ending.
+     */
+    fun setSourceFallback(bitmap: Bitmap, averageColor: Int)
+
+    /**
      * Feeds the latest camera-face landmarks (flat normalised x,y pairs), or
      * null when no face is seen. [frameWidth]/[frameHeight] describe the
      * upright analysis frame the landmarks came from.

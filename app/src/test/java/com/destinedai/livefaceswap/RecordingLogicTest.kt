@@ -55,6 +55,7 @@ class RecordingLogicTest {
     fun `face fades out immediately when lost - no lingering mask`() {
         val tracker = FacePresenceTracker()
         tracker.onFaceSeen(0L)
+        tracker.onFaceSeen(300L) // tracked continuously to full blend
         tracker.advance(300L)
         assertEquals(1f, tracker.alpha, 0.001f)
         // Phone dropped: face gone. After the short dropout grace the fade
@@ -89,6 +90,22 @@ class RecordingLogicTest {
         assertTrue(tracker.alpha >= FacePresenceTracker.BLEND_IN_FLOOR)
         tracker.advance(1100L)
         assertEquals(1f, tracker.alpha, 0.001f)
+    }
+
+    @Test
+    fun `stalled results fade the mask via watchdog`() {
+        val tracker = FacePresenceTracker()
+        tracker.onFaceSeen(0L)
+        tracker.onFaceSeen(300L)
+        tracker.advance(300L)
+        assertEquals(1f, tracker.alpha, 0.001f)
+        // No further results at all (inference/camera stall): after the
+        // stall timeout the mask must fade instead of freezing.
+        tracker.advance(600L)
+        assertTrue("alpha should fade on stall, was ${tracker.alpha}", tracker.alpha < 1f)
+        tracker.advance(900L)
+        assertEquals(0f, tracker.alpha, 0.001f)
+        assertTrue(tracker.isFullyHidden)
     }
 
     @Test

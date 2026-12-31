@@ -41,8 +41,10 @@ import kotlin.concurrent.thread
  *    same feathering/pose/presence alpha and colour matching. The GPU does
  *    the compositing; the CPU only copies one small frame per analysis
  *    frame (~1.2 MB memcpy, well under a millisecond).
- *  - Output is 720×960 portrait (960×720 landscape), 30 fps, ~8 Mbit/s —
- *    the 480×640 analysis frame upscaled by the GPU, which is the honest
+ *  - Output short edge is 720 px, long edge follows the preview aspect
+ *    (720×960 for 3:4, taller for full-screen phones), 30 fps — the
+ *    480×640 analysis frame centre-cropped exactly like the FILL_CENTER
+ *    preview and upscaled by the GPU, which is the honest
  *    resolution limit of the analysis stream; encoding at the preview's
  *    higher resolution would require copying GPU frames back to the CPU
  *    every frame and would hurt the smoothness she cares about most.
@@ -72,11 +74,17 @@ class VideoRecorder(
     private var latestFrameTimeNs = 0L
     private var frameSequence = 0L
 
-    private data class AudioChunk(val pcm: ByteArray, val arrivalNs: Long)
+    private data class AudioChunk(
+        val pcm: ByteArray,
+        val samplesBefore: Long,
+        val sampleCount: Int
+    )
     private val audioQueue = ConcurrentLinkedQueue<AudioChunk>()
 
     @Volatile
     private var withAudio = false
+    @Volatile
+    private var targetAspect = 0.75f
     @Volatile
     private var startTimeNs = 0L
 
@@ -125,16 +133,20 @@ class VideoRecorder(
      * Offers changed-voice samples from the voice engine tap (audio thread).
      * Copies to PCM16 and queues for the AAC encoder.
      */
-    fun offerAudio(samples: FloatArray, count: Int) {
+    fun offerAudio(samples: FloatArray, count: Int, samplesBefore: Long) {
         if (!stateMachine.isBusy || !withAudio) return
-        if (audioQueue.size > MAX_AUDIO_QUEUE) return // never grow unbounded
+        if (audioQueue.size > MAX_AUDIO_QUEUE) {
+            // Drop oldest rather than newest: timestamps come from the
+            // sample clock, so a gap stays a gap instead of shifting sync.
+            audioQueue.poll()
+        }
         val pcm = ByteArray(count * 2)
         for (i in 0 until count) {
             val value = (samples[i].coerceIn(-1f, 1f) * Short.MAX_VALUE).toInt()
             pcm[i * 2] = (value and 0xFF).toByte()
             pcm[i * 2 + 1] = ((value shr 8) and 0xFF).toByte()
         }
-        audioQueue.add(AudioChunk(pcm, System.nanoTime()))
+        audioQueue.add(AudioChunk(pcm, samplesBefore, count))
     }
 
     /**
@@ -145,14 +157,26 @@ class VideoRecorder(
      */
     fun start(
         withAudio: Boolean,
+        targetAspect: Float = 0.75f,
         onStarted: () -> Unit,
         onFinished: (File?) -> Unit,
         onError: (String) -> Unit
     ): Boolean {
         if (!stateMachine.beginStart()) return false
         this.withAudio = withAudio
+        this.targetAspect = targetAspect.coerceIn(0.35f, 2.85f)
         stopRequested = false
         audioQueue.clear()
+        // Per-recording clocks must reset: a stale lastAudioPtsUs from the
+        // previous recording forced every chunk of the next one onto a
+        // +1ms staircase (sped-up, desynced audio).
+        lastAudioPtsUs = -1L
+        firstAudioSamplesBefore = -1L
+        synchronized(frameLock) {
+            latestFrame = null
+            latestFrameTimeNs = 0L
+            frameSequence = 0L
+        }
         startTimeNs = System.nanoTime()
         recorderThread = thread(name = "video-recorder", priority = Thread.MAX_PRIORITY - 2) {
             runRecording(onStarted, onFinished, onError)
@@ -191,9 +215,22 @@ class VideoRecorder(
         try {
             // Wait briefly for a camera frame so output orientation matches.
             val firstFrame = waitForFrame(FRAME_WAIT_MS)
-            val portrait = firstFrame == null || firstFrame.height >= firstFrame.width
-            val videoWidth = if (portrait) OUTPUT_SHORT_EDGE else OUTPUT_LONG_EDGE
-            val videoHeight = if (portrait) OUTPUT_LONG_EDGE else OUTPUT_SHORT_EDGE
+            val portrait = targetAspect <= 1f
+            fun evenClamped(value: Float): Int =
+                ((value.toInt() / 2) * 2).coerceIn(OUTPUT_LONG_EDGE, OUTPUT_MAX_LONG_EDGE)
+            val videoWidth: Int
+            val videoHeight: Int
+            if (portrait) {
+                videoWidth = OUTPUT_SHORT_EDGE
+                videoHeight = evenClamped(OUTPUT_SHORT_EDGE / targetAspect)
+            } else {
+                videoHeight = OUTPUT_SHORT_EDGE
+                videoWidth = evenClamped(OUTPUT_SHORT_EDGE * targetAspect)
+            }
+            val outputAspect = videoWidth.toFloat() / videoHeight.toFloat()
+            val videoBitRate = (VIDEO_BIT_RATE.toLong() * videoWidth * videoHeight /
+                (OUTPUT_SHORT_EDGE.toLong() * OUTPUT_LONG_EDGE)).toInt()
+                .coerceIn(VIDEO_BIT_RATE, 14_000_000)
 
             val videoFormat = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight
@@ -202,7 +239,7 @@ class VideoRecorder(
                     MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
                 )
-                setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BIT_RATE)
+                setInteger(MediaFormat.KEY_BIT_RATE, videoBitRate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_S)
             }
@@ -236,7 +273,9 @@ class VideoRecorder(
             renderer.setViewport(videoWidth, videoHeight)
 
             stateMachine.markRecording()
-            startTimeNs = System.nanoTime()
+            // startTimeNs stays at the start() call: resetting it here made
+            // already-queued frames/audio pre-date zero and clamp onto a
+            // fake staircase. Encoder setup time is part of both tracks.
             onStarted()
 
             var lastRenderedSequence = -1L
@@ -257,7 +296,20 @@ class VideoRecorder(
                 val frameDue = sequence != lastRenderedSequence
                 val repeatDue = nowNs - lastRenderNs >= FRAME_INTERVAL_NS
                 if (frame != null && (frameDue || repeatDue)) {
-                    renderer.draw(frame, meshProvider())
+                    // Copy under the lock: the analyzer alternates two
+                    // buffers and can overwrite this one mid-GL-upload,
+                    // tearing the recorded frame.
+                    val frameCopy = synchronized(frameLock) {
+                        val copy = obtainRenderBuffer(frame.width, frame.height)
+                        android.graphics.Canvas(copy).drawBitmap(frame, 0f, 0f, null)
+                        copy
+                    }
+                    val frameAspect = frameCopy.width.toFloat() / frameCopy.height.toFloat()
+                    renderer.draw(
+                        frameCopy,
+                        meshProvider(),
+                        centerCropRect(frameAspect, outputAspect)
+                    )
                     var ptsUs = (frameTimeNs - startTimeNs) / 1000L
                     if (!frameDue) ptsUs = (nowNs - startTimeNs) / 1000L
                     if (ptsUs <= lastVideoPtsUs) ptsUs = lastVideoPtsUs + 1000L
@@ -327,6 +379,18 @@ class VideoRecorder(
     }
 
     private var lastAudioPtsUs = -1L
+    private var firstAudioSamplesBefore = -1L
+    private var renderBuffer: Bitmap? = null
+
+    private fun obtainRenderBuffer(width: Int, height: Int): Bitmap {
+        val existing = renderBuffer
+        if (existing != null && existing.width == width && existing.height == height) {
+            return existing
+        }
+        existing?.recycle()
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            .also { renderBuffer = it }
+    }
 
     private fun feedAudioEncoder(codec: MediaCodec) {
         while (true) {
@@ -338,10 +402,19 @@ class VideoRecorder(
             buffer.clear()
             val toWrite = minOf(chunk.pcm.size, buffer.remaining())
             buffer.put(chunk.pcm, 0, toWrite)
-            // Arrival time minus DSP + chunk latency, monotonic.
-            var ptsUs = (chunk.arrivalNs - startTimeNs) / 1000L - AUDIO_LATENCY_COMPENSATION_US
-            if (ptsUs < 0) ptsUs = 0
-            if (ptsUs <= lastAudioPtsUs) ptsUs = lastAudioPtsUs + 1000L
+            // Sample-clock PTS (see SwapLogic.audioChunkPtsUs): exact chunk
+            // spacing regardless of thread arrival jitter.
+            if (firstAudioSamplesBefore < 0L) {
+                firstAudioSamplesBefore = chunk.samplesBefore
+            }
+            val ptsUs = audioChunkPtsUs(
+                samplesBefore = chunk.samplesBefore,
+                firstSamplesBefore = firstAudioSamplesBefore,
+                sampleRate = AUDIO_SAMPLE_RATE,
+                latencyCompensationUs = AUDIO_LATENCY_COMPENSATION_US,
+                lastPtsUs = lastAudioPtsUs,
+                chunkSamples = chunk.sampleCount
+            )
             lastAudioPtsUs = ptsUs
             codec.queueInputBuffer(inputIndex, 0, toWrite, ptsUs, 0)
         }
@@ -439,7 +512,13 @@ class VideoRecorder(
                 set(0, info.size, info.presentationTimeUs, info.flags)
             }
             val sample = Pending(isAudio, copy, infoCopy)
-            if (muxerStarted) writeNow(sample) else pending.add(sample)
+            if (muxerStarted) {
+                writeNow(sample)
+            } else if (pending.size < MAX_PENDING_SAMPLES) {
+                pending.add(sample)
+            } else {
+                Log.w(TAG, "Muxer not started; dropping sample to bound memory")
+            }
         }
 
         private fun writeNow(sample: Pending) {
@@ -454,6 +533,7 @@ class VideoRecorder(
 
         companion object {
             private const val TAG = "VideoRecorder"
+            private const val MAX_PENDING_SAMPLES = 600
         }
     }
 
@@ -567,7 +647,7 @@ class VideoRecorder(
             GLES20.glViewport(0, 0, width, height)
         }
 
-        fun draw(frame: Bitmap, mesh: MeshSnapshot?) {
+        fun draw(frame: Bitmap, mesh: MeshSnapshot?, crop: FloatArray) {
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
@@ -583,6 +663,22 @@ class VideoRecorder(
                 cameraTextureWidth = frame.width
                 cameraTextureHeight = frame.height
             }
+            // Centre-crop the camera texture to the preview framing.
+            // GL v is flipped for top-down bitmaps (see quadTexCoords).
+            val cropLeft = crop[0]
+            val cropTop = crop[1]
+            val cropRight = crop[0] + crop[2]
+            val cropBottom = crop[1] + crop[3]
+            quadTexCoords.clear()
+            quadTexCoords.put(
+                floatArrayOf(
+                    cropLeft, 1f - cropBottom,
+                    cropRight, 1f - cropBottom,
+                    cropLeft, 1f - cropTop,
+                    cropRight, 1f - cropTop
+                )
+            )
+            quadTexCoords.flip()
             bindAttrib(quadProgram, "aPosition", quadPositions, 2)
             bindAttrib(quadProgram, "aTexCoord", quadTexCoords, 2)
             GLES20.glUniform1i(GLES20.glGetUniformLocation(quadProgram, "uTexture"), 0)
@@ -607,8 +703,10 @@ class VideoRecorder(
             meshPositions.clear()
             var i = 0
             while (i < mesh.vertices.size) {
-                meshPositions.put(mesh.vertices[i] * 2f - 1f)
-                meshPositions.put(1f - mesh.vertices[i + 1] * 2f)
+                val croppedX = (mesh.vertices[i] - crop[0]) / crop[2]
+                val croppedY = (mesh.vertices[i + 1] - crop[1]) / crop[3]
+                meshPositions.put(croppedX * 2f - 1f)
+                meshPositions.put(1f - croppedY * 2f)
                 i += 2
             }
             meshPositions.flip()
@@ -770,6 +868,7 @@ class VideoRecorder(
         private const val TAG = "VideoRecorder"
         private const val OUTPUT_SHORT_EDGE = 720
         private const val OUTPUT_LONG_EDGE = 960
+        private const val OUTPUT_MAX_LONG_EDGE = 1440
         private const val FRAME_RATE = 30
         private const val FRAME_INTERVAL_NS = 33_333_333L
         private const val VIDEO_BIT_RATE = 8_000_000

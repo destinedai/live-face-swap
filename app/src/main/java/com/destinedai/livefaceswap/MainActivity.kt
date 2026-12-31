@@ -44,12 +44,14 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -137,9 +139,23 @@ class MainActivity : ComponentActivity() {
 
     @Volatile
     private var lensFacing = CameraSelector.LENS_FACING_FRONT
+
+    /** Incremented on every camera bind/flip; stale frames/results dropped. */
+    @Volatile private var cameraGeneration = 0
     private var cameraStarted = false
     private var modelReady = false
     private var sourceBitmap: Bitmap? = null
+
+    /** Replaced source photos, recycled only at destroy: the recorder's GL
+     *  texture/snapshot may still reference the previous bitmap. */
+    private val retiredSourceBitmaps = mutableListOf<Bitmap>()
+
+    /** Incremented per photo pick; stale decode results are discarded. */
+    @Volatile private var photoGeneration = 0
+
+    private var frameAnalyzer: CameraFrameAnalyzer? = null
+    private var voiceCustomActive = false
+    private var recordingErrorShown = false
 
     // Status state, so we only touch the UI when something actually changes.
     @Volatile
@@ -232,9 +248,11 @@ class MainActivity : ComponentActivity() {
 
         landmarkerHelper = FaceLandmarkerHelper(
             context = this,
-            onLiveResult = { landmarks, width, height ->
+            onLiveResult = { landmarks, width, height, generation ->
                 if (debugFakeFace) return@FaceLandmarkerHelper
+                if (generation != cameraGeneration) return@FaceLandmarkerHelper
                 swapEngine.updateTarget(landmarks, width, height)
+                frameAnalyzer?.setFaceRegion(landmarks)
                 val seen = landmarks != null
                 if (seen != cameraFaceSeen) {
                     cameraFaceSeen = seen
@@ -260,6 +278,8 @@ class MainActivity : ComponentActivity() {
                 return@setOnClickListener
             }
             torchOn = false
+            updateTorchButton()
+            cameraGeneration++
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
                 CameraSelector.LENS_FACING_BACK
             } else {
@@ -322,6 +342,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         if (::voiceEngine.isInitialized) voiceEngine.stop()
+        retiredSourceBitmaps.forEach { it.recycle() }
+        retiredSourceBitmaps.clear()
         landmarkerHelper.close()
         cameraExecutor.shutdown()
         backgroundExecutor.shutdown()
@@ -386,7 +408,13 @@ class MainActivity : ComponentActivity() {
                 // Fine-tune to any tone: pitch -8…+8 semitones, tone 0.80…1.25.
                 val pitchSemitones = pitchSlider.progress / 10.0 - 8.0
                 val formant = 0.80 + toneSlider.progress / 100.0 * 0.45
-                voiceEngine.applyCustom(pitchSemitones, formant)
+                voiceCustomActive = true
+                // Keep the selected preset's brightness/tremor: dragging a
+                // slider must not silently strip the aged/bright character.
+                voiceEngine.applyCustom(
+                    pitchSemitones, formant,
+                    selectedVoicePreset.brightness, selectedVoicePreset.tremorDepth
+                )
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
@@ -430,6 +458,7 @@ class MainActivity : ComponentActivity() {
 
     private fun selectVoicePreset(preset: VoicePreset) {
         selectedVoicePreset = preset
+        voiceCustomActive = false
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
             .putString(PREF_VOICE_PRESET, preset.name).apply()
         refreshVoicePresetChips()
@@ -624,13 +653,40 @@ class MainActivity : ComponentActivity() {
     }
 
     /** A photo was recognised: face button becomes its round thumbnail. */
-    private fun onSourceFaceLoaded(bitmap: Bitmap) {
+    private fun onSourceFaceLoaded(bitmap: Bitmap, landmarks: FloatArray? = null) {
+        // Crop around the recognised face when known (a centre crop can
+        // miss an off-centre face entirely); centre otherwise.
         val side = minOf(bitmap.width, bitmap.height)
-        val thumb = Bitmap.createBitmap(
-            bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side
-        )
+        var cropLeft = (bitmap.width - side) / 2
+        var cropTop = (bitmap.height - side) / 2
+        if (landmarks != null && landmarks.size >= 4) {
+            var minX = 1f; var minY = 1f; var maxX = 0f; var maxY = 0f
+            var i = 0
+            while (i < landmarks.size / 2) {
+                minX = minOf(minX, landmarks[i * 2]); maxX = maxOf(maxX, landmarks[i * 2])
+                minY = minOf(minY, landmarks[i * 2 + 1]); maxY = maxOf(maxY, landmarks[i * 2 + 1])
+                i += 4
+            }
+            val faceSide = maxOf(maxX - minX, maxY - minY) * 1.6f
+            val cropSide = minOf(
+                side,
+                maxOf(1, (faceSide * maxOf(bitmap.width, bitmap.height)).toInt())
+            )
+            val cx = (minX + maxX) / 2f * bitmap.width
+            val cy = (minY + maxY) / 2f * bitmap.height
+            cropLeft = (cx - cropSide / 2f).toInt().coerceIn(0, bitmap.width - cropSide)
+            cropTop = (cy - cropSide / 2f).toInt().coerceIn(0, bitmap.height - cropSide)
+            val thumb = Bitmap.createBitmap(bitmap, cropLeft, cropTop, cropSide, cropSide)
+            finishThumbnail(thumb, bitmap)
+            return
+        }
+        val thumb = Bitmap.createBitmap(bitmap, cropLeft, cropTop, side, side)
+        finishThumbnail(thumb, bitmap)
+    }
+
+    private fun finishThumbnail(thumb: Bitmap, source: Bitmap) {
         val scaled = Bitmap.createScaledBitmap(thumb, 180, 180, true)
-        if (thumb !== bitmap && thumb !== scaled) thumb.recycle()
+        if (thumb !== source && thumb !== scaled) thumb.recycle()
         // Circular-mask the bitmap itself so the round thumbnail is round
         // on every device/render path, not just where outline clipping runs.
         val round = Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888)
@@ -723,8 +779,11 @@ class MainActivity : ComponentActivity() {
             PackageManager.PERMISSION_GRANTED
 
     private fun startCamera() {
+        val bindGeneration = ++cameraGeneration
+        val facingAtBind = lensFacing
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
+            if (bindGeneration != cameraGeneration) return@addListener
             try {
                 val provider = providerFuture.get()
                 // Preview and analysis share a 4:3 aspect ratio so landmark
@@ -759,39 +818,65 @@ class MainActivity : ComponentActivity() {
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .build()
                     .also {
-                        it.setAnalyzer(
-                            cameraExecutor,
-                            CameraFrameAnalyzer(
+                        val analyzer = CameraFrameAnalyzer(
                                 isFrontCamera = {
-                                    lensFacing == CameraSelector.LENS_FACING_FRONT
+                                    facingAtBind == CameraSelector.LENS_FACING_FRONT
                                 },
                                 onFrame = { bitmap ->
+                                    if (bindGeneration != cameraGeneration) return@CameraFrameAnalyzer
                                     // Recorder copies the frame first (it is
                                     // the exact frame landmarks will describe),
                                     // then MediaPipe tracks it. No-op when not
                                     // recording, so preview speed is unaffected.
                                     videoRecorder.offerFrame(bitmap)
-                                    landmarkerHelper.detectLive(bitmap)
+                                    landmarkerHelper.detectLive(bitmap, bindGeneration)
                                 },
                                 onCameraAverageColor = { color ->
-                                    if (swapEngine.hasSource) {
+                                    if (bindGeneration == cameraGeneration && swapEngine.hasSource) {
                                         swapEngine.updateCameraAverageColor(color)
                                     }
                                 }
                             )
-                        )
+                        frameAnalyzer = analyzer
+                        it.setAnalyzer(cameraExecutor, analyzer)
                     }
 
                 val selector = CameraSelector.Builder()
-                    .requireLensFacing(lensFacing)
+                    .requireLensFacing(facingAtBind)
                     .build()
 
                 provider.unbindAll()
-                camera = provider.bindToLifecycle(this, selector, preview, analysis)
+                // Bind through a ViewPort when the preview is laid out so
+                // preview and analysis share the exact crop rectangle;
+                // otherwise a fallback aspect mismatch offsets the mesh
+                // from the face. Without a viewport, the shared 4:3
+                // selectors still apply.
+                val viewPort = previewView.viewPort
+                camera = if (viewPort != null) {
+                    val group = UseCaseGroup.Builder()
+                        .addUseCase(preview)
+                        .addUseCase(analysis)
+                        .setViewPort(viewPort)
+                        .build()
+                    provider.bindToLifecycle(this, selector, group)
+                } else {
+                    provider.bindToLifecycle(this, selector, preview, analysis)
+                }
                 cameraStarted = true
+                val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
+                if (!hasFlash) torchOn = false
+                torchButton.visibility =
+                    if (facingAtBind == CameraSelector.LENS_FACING_BACK && hasFlash) {
+                        View.VISIBLE
+                    } else {
+                        View.GONE
+                    }
+                updateTorchButton()
             } catch (t: Throwable) {
+                if (bindGeneration != cameraGeneration) return@addListener
                 Log.e(TAG, "Camera start failed", t)
                 cameraStarted = false
+                enableCameraButton.visibility = View.VISIBLE
                 Toast.makeText(this, R.string.capture_failed, Toast.LENGTH_LONG).show()
             }
         }, ContextCompat.getMainExecutor(this))
@@ -799,41 +884,107 @@ class MainActivity : ComponentActivity() {
 
     /** Handles the picked photo: decode, recognise the face, lock it in. */
     private fun onPhotoPicked(uri: Uri) {
-        setStatus(R.string.status_recognising)
+        setStatus(R.string.status_recognising, sticky = true)
         val pickedAtMs = SystemClock.uptimeMillis()
+        val generation = ++photoGeneration
         photoExecutor.execute {
             val bitmap = decodePhoto(uri)
             val decodedMs = SystemClock.uptimeMillis() - pickedAtMs
             if (bitmap == null) {
-                runOnUiThread { setStatus(R.string.status_no_face_photo) }
+                runOnUiThread {
+                    if (generation == photoGeneration) {
+                        setStatus(R.string.status_photo_unreadable)
+                    }
+                }
                 return@execute
             }
-            // Warm-up at app start means the model is already ready; this
-            // is only a safety net for an upload in the first moments.
             if (!landmarkerHelper.isReady) landmarkerHelper.warmUp()
-            val landmarks = landmarkerHelper.detectInPhoto(bitmap)
+            val result = landmarkerHelper.detectInPhoto(bitmap)
             Log.i(
                 TAG,
-                "Upload: decode ${decodedMs}ms, recognised in " +
+                "Upload: decode ${decodedMs}ms, detection $result in " +
                     "${SystemClock.uptimeMillis() - pickedAtMs}ms total"
             )
-            if (landmarks == null) {
-                bitmap.recycle()
-                runOnUiThread { setStatus(R.string.status_no_face_photo) }
-                return@execute
-            }
-            val averageColor = averageFaceColor(bitmap, landmarks)
             runOnUiThread {
-                val previous = sourceBitmap
-                sourceBitmap = bitmap
-                swapEngine.setSource(bitmap, landmarks, averageColor)
-                setSwapEnabled(true)
-                faceLockedAnnounced = false
-                onSourceFaceLoaded(bitmap)
-                if (previous != null && previous !== bitmap) previous.recycle()
-                updateStatus()
+                if (generation != photoGeneration) {
+                    bitmap.recycle()
+                    return@runOnUiThread
+                }
+                when (result) {
+                    is PhotoDetectionResult.Found -> {
+                        val averageColor = averageFaceColor(bitmap, result.landmarks)
+                        lockInSource(bitmap, result.landmarks, averageColor, approximate = false)
+                    }
+                    PhotoDetectionResult.NoFace -> {
+                        // Never dead-end on an ordinary photo: swap with
+                        // approximate centred alignment and say so. Tapping
+                        // the face button again picks a different photo.
+                        val rect = fallbackFaceRect(bitmap.width, bitmap.height)
+                        val averageColor = averageRegionColor(bitmap, rect)
+                        lockInSource(bitmap, null, averageColor, approximate = true)
+                    }
+                    PhotoDetectionResult.ModelUnavailable -> {
+                        if (landmarkerHelper.isReady) {
+                            // Live tracking works; only photo recognition
+                            // failed. Fallback alignment still swaps.
+                            val rect = fallbackFaceRect(bitmap.width, bitmap.height)
+                            val averageColor = averageRegionColor(bitmap, rect)
+                            lockInSource(bitmap, null, averageColor, approximate = true)
+                        } else {
+                            bitmap.recycle()
+                            setStatus(R.string.status_model_failed, sticky = true)
+                        }
+                    }
+                }
             }
         }
+    }
+
+    private fun lockInSource(
+        bitmap: Bitmap,
+        landmarks: FloatArray?,
+        averageColor: Int,
+        approximate: Boolean
+    ) {
+        val previous = sourceBitmap
+        sourceBitmap = bitmap
+        if (landmarks != null) {
+            swapEngine.setSource(bitmap, landmarks, averageColor)
+        } else {
+            swapEngine.setSourceFallback(bitmap, averageColor)
+        }
+        setSwapEnabled(true)
+        faceLockedAnnounced = false
+        onSourceFaceLoaded(bitmap, landmarks)
+        if (previous != null && previous !== bitmap) retiredSourceBitmaps.add(previous)
+        if (approximate) {
+            setStatus(R.string.status_face_approx)
+            faceLockedAnnounced = true
+        } else {
+            updateStatus()
+        }
+    }
+
+    /** Average colour inside a normalised rectangle of the photo. */
+    private fun averageRegionColor(bitmap: Bitmap, rect: FloatArray): Int {
+        var r = 0L; var g = 0L; var b = 0L; var count = 0
+        val startX = (rect[0] * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val endX = ((rect[0] + rect[2]) * bitmap.width).toInt().coerceIn(startX + 1, bitmap.width)
+        val startY = (rect[1] * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val endY = ((rect[1] + rect[3]) * bitmap.height).toInt().coerceIn(startY + 1, bitmap.height)
+        var y = startY
+        while (y < endY) {
+            var x = startX
+            while (x < endX) {
+                val pixel = bitmap.getPixel(x, y)
+                r += Color.red(pixel); g += Color.green(pixel); b += Color.blue(pixel)
+                count++
+                x += maxOf(1, (endX - startX) / 24)
+            }
+            y += maxOf(1, (endY - startY) / 24)
+        }
+        if (count == 0) return Color.TRANSPARENT
+        return Color.rgb((r / count).toInt(), (g / count).toInt(), (b / count).toInt())
     }
 
     /**
@@ -864,27 +1015,59 @@ class MainActivity : ComponentActivity() {
             var bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
                 ?: return null
 
-            // Honour EXIF orientation (photos from the gallery are often rotated).
-            val rotation = ByteArrayInputStream(bytes).use { stream ->
-                when (ExifInterface(stream).getAttributeInt(
+            // Honour every EXIF orientation, including the flip/transpose
+            // variants front-camera selfies commonly carry. Handling only
+            // pure rotations left transposed photos sideways, and face
+            // detection then failed on a photo that looked fine in gallery.
+            val orientation = ByteArrayInputStream(bytes).use { stream ->
+                ExifInterface(stream).getAttributeInt(
                     ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-                )) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                    else -> 0f
+                )
+            }
+            val matrix = Matrix()
+            when (orientation) {
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f); matrix.postScale(-1f, 1f)
                 }
             }
-            if (rotation != 0f) {
-                val matrix = Matrix().apply { postRotate(rotation) }
-                val rotated = Bitmap.createBitmap(
+            if (!matrix.isIdentity) {
+                val transformed = Bitmap.createBitmap(
                     bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
                 )
-                if (rotated !== bitmap) bitmap.recycle()
-                bitmap = rotated
+                if (transformed !== bitmap) bitmap.recycle()
+                bitmap = transformed
             }
-            if (bitmap.config != Bitmap.Config.ARGB_8888) {
-                val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            // Exact cap (sample-size alone can leave ~2x the target, which
+            // slows detection and texture upload for no quality gain).
+            val longest = maxOf(bitmap.width, bitmap.height)
+            if (longest > MAX_PHOTO_DIMENSION) {
+                val scale = MAX_PHOTO_DIMENSION.toFloat() / longest
+                val scaled = Bitmap.createScaledBitmap(
+                    bitmap,
+                    maxOf(1, (bitmap.width * scale).toInt()),
+                    maxOf(1, (bitmap.height * scale).toInt()),
+                    true
+                )
+                if (scaled !== bitmap) bitmap.recycle()
+                bitmap = scaled
+            }
+            if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.hasAlpha()) {
+                // Composite transparency onto white: transparent pixels read
+                // as black to the model and can hide the face entirely.
+                val copy = Bitmap.createBitmap(
+                    bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888
+                )
+                val canvas = Canvas(copy)
+                canvas.drawColor(Color.WHITE)
+                canvas.drawBitmap(bitmap, 0f, 0f, null)
                 bitmap.recycle()
                 bitmap = copy
             }
@@ -944,7 +1127,13 @@ class MainActivity : ComponentActivity() {
         canvas.restore()
         previewBitmap.recycle()
 
-        val thumbnailBitmap = Bitmap.createScaledBitmap(output, 160, 160, true)
+        val thumbScale = minOf(160f / output.width, 160f / output.height)
+        val thumbnailBitmap = Bitmap.createScaledBitmap(
+            output,
+            maxOf(1, (output.width * thumbScale).toInt()),
+            maxOf(1, (output.height * thumbScale).toInt()),
+            true
+        )
         backgroundExecutor.execute {
             val savedUri = saveToGallery(output)
             output.recycle()
@@ -992,7 +1181,7 @@ class MainActivity : ComponentActivity() {
                 FileOutputStream(file).use { out ->
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
                 }
-                Uri.fromFile(file)
+                FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Saving capture failed", t)
@@ -1081,12 +1270,19 @@ class MainActivity : ComponentActivity() {
             // Mute the speaker monitor while recording to prevent feedback;
             // the changed voice still goes into the video.
             voiceEngine.monitorMuted = true
-            voiceEngine.audioTap = { samples, count, _ ->
-                videoRecorder.offerAudio(samples, count)
+            voiceEngine.audioTap = { samples, count, samplesBefore ->
+                videoRecorder.offerAudio(samples, count, samplesBefore)
             }
+        }
+        recordingErrorShown = false
+        val previewAspect = if (previewView.width > 0 && previewView.height > 0) {
+            previewView.width.toFloat() / previewView.height.toFloat()
+        } else {
+            0.75f
         }
         val started = videoRecorder.start(
             withAudio = withAudio,
+            targetAspect = previewAspect,
             onStarted = {
                 runOnUiThread {
                     shutterButton.isEnabled = true
@@ -1106,6 +1302,8 @@ class MainActivity : ComponentActivity() {
             onError = { message ->
                 Log.e(TAG, "Video recording error: $message")
                 runOnUiThread {
+                    // onFinished(null) follows an error; show one message.
+                    recordingErrorShown = true
                     Toast.makeText(this, R.string.recording_failed, Toast.LENGTH_LONG).show()
                 }
             }
@@ -1123,7 +1321,9 @@ class MainActivity : ComponentActivity() {
         setRecordingChrome(false)
         cleanupRecordingAudio()
         if (file == null) {
-            Toast.makeText(this, R.string.recording_failed, Toast.LENGTH_LONG).show()
+            if (!recordingErrorShown) {
+                Toast.makeText(this, R.string.recording_failed, Toast.LENGTH_LONG).show()
+            }
             return
         }
         backgroundExecutor.execute {
@@ -1155,12 +1355,26 @@ class MainActivity : ComponentActivity() {
     private fun cleanupRecordingAudio() {
         voiceEngine.audioTap = null
         voiceEngine.monitorMuted = false
-        if (!voiceWasRunningBeforeRecording && voiceEngine.isRunning && !voiceEnabled) {
-            voiceEngine.stop()
+        if (!voiceEnabled) {
+            // Changer off (including switched off mid-recording): the engine
+            // must stop, not keep playing the restored preset aloud.
+            if (voiceEngine.isRunning) voiceEngine.stop()
+            return
         }
-        // If the changer was on, restore her chosen preset (recording with
-        // the panel closed used Natural).
-        if (voiceEngine.isRunning) voiceEngine.applyPreset(selectedVoicePreset)
+        if (voiceEngine.isRunning) {
+            // Restore exactly what she had: custom slider values if she
+            // fine-tuned, else the selected preset.
+            if (voiceCustomActive) {
+                voiceEngine.applyCustom(
+                    pitchSlider.progress / 10.0 - 8.0,
+                    0.80 + toneSlider.progress / 100.0 * 0.45,
+                    selectedVoicePreset.brightness,
+                    selectedVoicePreset.tremorDepth
+                )
+            } else {
+                voiceEngine.applyPreset(selectedVoicePreset)
+            }
+        }
     }
 
     private fun saveVideoToGallery(file: File): Uri? {
@@ -1191,7 +1405,7 @@ class MainActivity : ComponentActivity() {
                 val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: return null
                 val target = File(dir, name)
                 file.copyTo(target, overwrite = true)
-                Uri.fromFile(target)
+                FileProvider.getUriForFile(this, "$packageName.fileprovider", target)
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Saving video failed", t)
@@ -1229,14 +1443,38 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    private fun updateTorchButton() {
+        if (::torchButton.isInitialized) {
+            torchButton.setBackgroundResource(
+                if (torchOn) R.drawable.bg_circle_button_active
+                else R.drawable.bg_circle_button
+            )
+        }
+    }
+
     private fun toggleTorch() {
-        val control = camera?.cameraControl ?: return
+        val activeCamera = camera ?: return
+        if (!activeCamera.cameraInfo.hasFlashUnit()) {
+            torchOn = false
+            torchButton.visibility = View.GONE
+            updateTorchButton()
+            return
+        }
         torchOn = !torchOn
-        control.enableTorch(torchOn)
-        torchButton.setBackgroundResource(
-            if (torchOn) R.drawable.bg_circle_button_active
-            else R.drawable.bg_circle_button
-        )
+        val requested = torchOn
+        val future = activeCamera.cameraControl.enableTorch(requested)
+        future.addListener({
+            try {
+                future.get()
+            } catch (t: Throwable) {
+                Log.w(TAG, "Torch toggle failed", t)
+                if (torchOn == requested) {
+                    torchOn = !requested
+                    updateTorchButton()
+                }
+            }
+        }, ContextCompat.getMainExecutor(this))
+        updateTorchButton()
         torchButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
     }
 

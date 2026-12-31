@@ -7,6 +7,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import android.util.Log
 import java.nio.ByteBuffer
 
 /**
@@ -44,6 +45,30 @@ class CameraFrameAnalyzer(
     private var rowArray: ByteArray? = null
     private var frameCount = 0L
 
+    /**
+     * Normalised face bounding box from the latest landmarks, used to sample
+     * skin colour from the face itself instead of a fixed centre rectangle
+     * (which averages in wall, hair and shirt whenever the face is off-centre
+     * and then "colour-matches" the swapped face to the background).
+     */
+    @Volatile
+    private var faceRegion: FloatArray? = null
+
+    fun setFaceRegion(landmarks: FloatArray?) {
+        if (landmarks == null || landmarks.size < 4) {
+            faceRegion = null
+            return
+        }
+        var minX = 1f; var minY = 1f; var maxX = 0f; var maxY = 0f
+        var i = 0
+        while (i < landmarks.size / 2) {
+            minX = minOf(minX, landmarks[i * 2]); maxX = maxOf(maxX, landmarks[i * 2])
+            minY = minOf(minY, landmarks[i * 2 + 1]); maxY = maxOf(maxY, landmarks[i * 2 + 1])
+            i += 4
+        }
+        faceRegion = floatArrayOf(minX, minY, maxX, maxY)
+    }
+
     override fun analyze(image: ImageProxy) {
         try {
             val width = image.width
@@ -51,6 +76,12 @@ class CameraFrameAnalyzer(
             val plane = image.planes[0]
             val buffer = plane.buffer
 
+            // RGBA_8888 guarantees 4 bytes/pixel; refuse anything else
+            // rather than copying garbage into the tracking frame.
+            if (plane.pixelStride != BYTES_PER_PIXEL) {
+                Log.w(TAG, "Unexpected pixelStride ${plane.pixelStride}")
+                return
+            }
             val src = obtainSourceBitmap(width, height)
             if (plane.rowStride == width * BYTES_PER_PIXEL) {
                 buffer.rewind()
@@ -82,7 +113,7 @@ class CameraFrameAnalyzer(
             onFrame(upright)
         } catch (t: Throwable) {
             // A single bad frame must never crash the camera pipeline.
-            android.util.Log.w(TAG, "Frame analysis failed", t)
+            Log.w(TAG, "Frame analysis failed", t)
         } finally {
             image.close()
         }
@@ -132,12 +163,24 @@ class CameraFrameAnalyzer(
         target.copyPixelsFromBuffer(packed)
     }
 
-    /** Average colour of a coarse grid over the central face area. */
+    /** Average colour over the tracked face region (inset), else centre. */
     private fun sampleAverageColor(bitmap: Bitmap): Int? {
-        val startX = bitmap.width / 4
-        val endX = bitmap.width * 3 / 4
-        val startY = bitmap.height / 5
-        val endY = bitmap.height * 3 / 5
+        val region = faceRegion
+        val startX: Int; val endX: Int; val startY: Int; val endY: Int
+        if (region != null && region[2] > region[0] && region[3] > region[1]) {
+            // Inset 28% so hair/edge/background stay out of the average.
+            val insetX = (region[2] - region[0]) * 0.28f
+            val insetY = (region[3] - region[1]) * 0.28f
+            startX = ((region[0] + insetX) * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+            endX = ((region[2] - insetX) * bitmap.width).toInt().coerceIn(startX + 1, bitmap.width)
+            startY = ((region[1] + insetY) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+            endY = ((region[3] - insetY) * bitmap.height).toInt().coerceIn(startY + 1, bitmap.height)
+        } else {
+            startX = bitmap.width / 4
+            endX = bitmap.width * 3 / 4
+            startY = bitmap.height / 5
+            endY = bitmap.height * 3 / 5
+        }
         var r = 0L
         var g = 0L
         var b = 0L
@@ -151,9 +194,9 @@ class CameraFrameAnalyzer(
                 g += Color.green(pixel)
                 b += Color.blue(pixel)
                 count++
-                x += SAMPLE_STEP_PX
+                x += maxOf(4, (endX - startX) / 16)
             }
-            y += SAMPLE_STEP_PX
+            y += maxOf(4, (endY - startY) / 16)
         }
         if (count == 0) return null
         return Color.rgb((r / count).toInt(), (g / count).toInt(), (b / count).toInt())
@@ -164,6 +207,5 @@ class CameraFrameAnalyzer(
         private const val BYTES_PER_PIXEL = 4
         private const val POOL_SIZE = 4
         private const val COLOUR_SAMPLE_EVERY_FRAMES = 20L
-        private const val SAMPLE_STEP_PX = 24
     }
 }

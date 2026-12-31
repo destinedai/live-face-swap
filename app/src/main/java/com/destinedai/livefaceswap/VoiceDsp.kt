@@ -79,11 +79,20 @@ class VoicePitchShifter(
     private val logMagnitude = DoubleArray(fftSize / 2 + 1)
     private val shiftedMagnitude = DoubleArray(fftSize / 2 + 1)
     private val shiftedFreq = DoubleArray(fftSize / 2 + 1)
+    private val shiftedWeight = DoubleArray(fftSize / 2 + 1)
     private val frame = DoubleArray(fftSize)
 
     // Brightness EQ state (one-pole low-pass blend).
     private var lowPassState = 0.0
     private var gateGain = 0.0
+    private var gateTarget = 0.0
+
+    // Natural-preset bypass: a phase vocoder at ratio 1.0 still colours the
+    // voice (bin remapping, phasiness), so near-neutral settings crossfade
+    // to a clean delay line aligned with the vocoder latency instead.
+    private val bypassDelay = DoubleArray(fftSize)
+    private var bypassWrite = 0
+    private var bypassMix = 0.0
 
     /** Applies a preset (or slider values) as new smoothed targets. */
     fun setSettings(pitchSemitones: Double, formantRatio: Double, brightness: Double, tremorDepth: Double) {
@@ -98,10 +107,29 @@ class VoicePitchShifter(
      * Output lags input by roughly one FFT frame; the first frames are the
      * priming silence of the overlap-add buffer.
      */
+    /** Clears all state so a restart never replays the previous session. */
+    fun reset() {
+        inFifo.fill(0.0); outFifo.fill(0.0); outWindowSum.fill(0.0)
+        prevPhase.fill(0.0); synthPhase.fill(0.0); bypassDelay.fill(0.0)
+        inWrite = 0; inAvailable = 0; outRead = 0; outWrite = 0; outAvailable = 0
+        bypassWrite = 0; bypassMix = 0.0
+        lowPassState = 0.0; gateGain = 0.0; gateTarget = 0.0
+        pitchRatio = targetPitchRatio; formantRatio = targetFormantRatio
+        brightness = targetBrightness; tremorDepth = targetTremorDepth
+    }
+
+    private fun isNeutral(): Boolean =
+        kotlin.math.abs(targetPitchRatio - 1.0) < 0.01 &&
+            kotlin.math.abs(targetFormantRatio - 1.0) < 0.01 &&
+            kotlin.math.abs(targetBrightness) < 0.01 &&
+            targetTremorDepth < 0.001
+
     fun process(input: FloatArray, output: FloatArray, count: Int) {
-        // Push input into the FIFO.
+        // Push input into the FIFO (sanitised: one NaN would poison the
+        // overlap-add buffers forever).
         for (i in 0 until count) {
-            inFifo[inWrite] = input[i].toDouble()
+            val v = input[i].toDouble()
+            inFifo[inWrite] = if (v.isFinite()) v.coerceIn(-1.5, 1.5) else 0.0
             inWrite = (inWrite + 1) % inFifo.size
             if (inAvailable < inFifo.size) inAvailable++
         }
@@ -122,7 +150,15 @@ class VoicePitchShifter(
                 outRead = (outRead + 1) % outFifo.size
                 outAvailable--
             }
-            output[i] = finishSample(sample).toFloat()
+            // Bypass delay line, aligned to the vocoder's FFT-frame latency.
+            val delayed = bypassDelay[bypassWrite]
+            val raw = input[i].toDouble()
+            bypassDelay[bypassWrite] = if (raw.isFinite()) raw else 0.0
+            bypassWrite = (bypassWrite + 1) % bypassDelay.size
+            val bypassTarget = if (isNeutral()) 1.0 else 0.0
+            bypassMix += (bypassTarget - bypassMix) * 0.002
+            val mixed = sample * (1.0 - bypassMix) + delayed * bypassMix
+            output[i] = finishSample(mixed).toFloat()
         }
     }
 
@@ -143,8 +179,12 @@ class VoicePitchShifter(
         var sumSquares = 0.0
         for (v in frame) sumSquares += v * v
         val rms = sqrt(sumSquares / fftSize)
-        val gateTarget = if (rms > GATE_THRESHOLD) 1.0 else 0.15
-        gateGain += (gateTarget - gateGain) * 0.25
+        // Hysteresis so the gate does not chatter/pump at the threshold.
+        gateTarget = when {
+            rms > GATE_THRESHOLD -> 1.0
+            rms < GATE_THRESHOLD * 0.55 -> GATE_FLOOR
+            else -> gateTarget
+        }
 
         // Window + FFT.
         for (i in 0 until fftSize) {
@@ -180,24 +220,65 @@ class VoicePitchShifter(
         // Shift bins by the pitch ratio, preserving formants separately.
         shiftedMagnitude.fill(0.0)
         shiftedFreq.fill(0.0)
+        shiftedWeight.fill(0.0)
         val expectedAdvance = 2.0 * PI * hopSize / fftSize
         for (k in 1 until bins) {
             val delta = phase[k] - prevPhase[k] - expectedAdvance * k
             val wrapped = delta - 2.0 * PI * Math.round(delta / (2.0 * PI))
             val trueFreqBin = k + wrapped / expectedAdvance
-            val targetBin = (k * pitchRatio).toInt()
-            if (targetBin < 1 || targetBin >= bins) continue
             // Excitation (magnitude with envelope removed), re-shaped by the
-            // envelope shifted by the (smaller) formant ratio.
+            // envelope shifted by the (smaller) formant ratio, with linear
+            // interpolation of the envelope instead of truncation.
             val excitation = magnitude[k] / max(envelope[k], 1e-9)
-            val envIndex = (targetBin / formantRatio).toInt().coerceIn(0, bins - 1)
-            val newMagnitude = excitation * envelope[envIndex]
-            if (newMagnitude > shiftedMagnitude[targetBin]) {
-                shiftedMagnitude[targetBin] = newMagnitude
-                shiftedFreq[targetBin] = trueFreqBin * pitchRatio
+            val exactTarget = k * pitchRatio
+            val envPos = (exactTarget / formantRatio).coerceIn(0.0, (bins - 1).toDouble())
+            val envLo = envPos.toInt()
+            val envHi = min(envLo + 1, bins - 1)
+            val envFrac = envPos - envLo
+            val envValue = envelope[envLo] * (1.0 - envFrac) + envelope[envHi] * envFrac
+            val newMagnitude = excitation * envValue
+            // Distribute energy over the two nearest target bins (power
+            // domain) instead of keeping only the largest collision:
+            // max-only mapping discards harmonics on down-shifts and leaves
+            // the metallic/phasy holes heard on up-shifts.
+            val targetLo = exactTarget.toInt()
+            val frac = exactTarget - targetLo
+            for (slot in 0..1) {
+                val bin = targetLo + slot
+                val weight = if (slot == 0) 1.0 - frac else frac
+                if (bin < 1 || bin >= bins || weight <= 0.0) continue
+                val power = newMagnitude * newMagnitude * weight
+                shiftedMagnitude[bin] += power
+                shiftedFreq[bin] += trueFreqBin * pitchRatio * power
+                shiftedWeight[bin] += power
             }
         }
         System.arraycopy(phase, 0, prevPhase, 0, bins)
+        // Convert accumulated power back to magnitude + weighted frequency,
+        // then fill small spectral holes left by up-shifting by interpolating
+        // neighbouring magnitudes (empty bins read as metallic ringing).
+        for (k in 1 until bins) {
+            if (shiftedWeight[k] > 0.0) {
+                shiftedFreq[k] /= shiftedWeight[k]
+                shiftedMagnitude[k] = sqrt(shiftedMagnitude[k])
+            }
+        }
+        var k = 1
+        while (k < bins) {
+            if (shiftedMagnitude[k] > 0.0) { k++; continue }
+            var end = k
+            while (end < bins && shiftedMagnitude[end] <= 0.0) end++
+            val left = if (k > 1) shiftedMagnitude[k - 1] else 0.0
+            val right = if (end < bins) shiftedMagnitude[end] else 0.0
+            if (left > 0.0 && right > 0.0 && end - k <= 3) {
+                for (j in k until end) {
+                    val t = (j - k + 1).toDouble() / (end - k + 1)
+                    shiftedMagnitude[j] = left * (1.0 - t) + right * t
+                    shiftedFreq[j] = j.toDouble()
+                }
+            }
+            k = end
+        }
 
         // Rebuild spectrum with propagated phases.
         fftRe.fill(0.0)
@@ -227,6 +308,10 @@ class VoicePitchShifter(
 
     /** Brightness EQ, tremor (aged presets), gate and soft limiting. */
     private fun finishSample(sample: Double): Double {
+        // Per-sample gate smoothing: fast attack, slow release. Updating
+        // the gain once per FFT hop steps audibly (pumping/clicks).
+        val gateCoeff = if (gateTarget > gateGain) 0.01 else 0.0008
+        gateGain += (gateTarget - gateGain) * gateCoeff
         var x = sample * gateGain
         // One-pole low-pass; brightness blends between dark and present.
         val coefficient = 0.18 + 0.5 * ((brightness + 1.0) / 2.0) // 0.18…0.68
@@ -242,12 +327,20 @@ class VoicePitchShifter(
             tremorPhase += 2.0 * PI * TREMOR_HZ / sampleRate
             x *= 1.0 - tremorDepth + tremorDepth * sin(tremorPhase)
         }
-        // Soft limiter: clean ceiling, no harsh clipping.
-        return tanh(x * 1.15) * 0.92
+        // Soft limiter with a linear region: below the knee the signal is
+        // untouched (the old always-on tanh compressed and dulled every
+        // sample, including the Natural preset); above it, tanh rounds off.
+        val knee = 0.82
+        val ax = kotlin.math.abs(x)
+        if (ax <= knee) return x
+        val over = (ax - knee) / (1.0 - knee)
+        val limited = knee + (1.0 - knee) * tanh(over)
+        return if (x < 0) -limited else limited
     }
 
     companion object {
         private const val GATE_THRESHOLD = 0.004
+        private const val GATE_FLOOR = 0.05
         private const val TREMOR_HZ = 5.0
     }
 }

@@ -1,1 +1,32 @@
-{"background_color":"#09090b","description":"Upload a photo and swap that face onto your live camera, in real time. AI runs on your device.","display":"standalone","icons":[{"purpose":"any","sizes":"192x192","src":"icons/icon-192.png","type":"image/png"},{"purpose":"any","sizes":"512x512","src":"icons/icon-512.png","type":"image/png"},{"purpose":"maskable","sizes":"512x512","src":"icons/icon-maskable-512.png","type":"image/png"}],"id":"./","name":"Live Face Swap","orientation":"portrait","scope":"./","short_name":"Face Swap","start_url":"./","theme_color":"#0b1f2a"}
+{
+  "background_color": "#0b1f2a",
+  "description": "Upload a photo and swap that face onto your live camera, in real time. AI runs on your device.",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "192x192",
+      "src": "icons/icon-192.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "any",
+      "sizes": "512x512",
+      "src": "icons/icon-512.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "maskable",
+      "sizes": "512x512",
+      "src": "icons/icon-maskable-512.png",
+      "type": "image/png"
+    }
+  ],
+  "id": "./",
+  "name": "Live Face Swap",
+  "orientation": "portrait",
+  "scope": "./",
+  "short_name": "Face Swap",
+  "start_url": "./",
+  "theme_color": "#0b1f2a"
+}

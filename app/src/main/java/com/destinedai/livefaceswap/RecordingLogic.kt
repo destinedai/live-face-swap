@@ -80,7 +80,9 @@ class FacePresenceTracker(
     /** How long the fade-out takes once the face is lost. Fast: no lingering mask. */
     private val fadeOutMs: Long = 130L,
     /** Brief dropouts shorter than this keep tracking (blink of the detector). */
-    private val dropoutGraceMs: Long = 90L
+    private val dropoutGraceMs: Long = 90L,
+    /** If results stop entirely for this long, fade even without a null result. */
+    private val stallTimeoutMs: Long = 250L
 ) {
     /** Current swap opacity from presence alone (0 = hidden, 1 = fully in). */
     var alpha: Float = 0f
@@ -118,6 +120,12 @@ class FacePresenceTracker(
 
     /** Advances the alpha ramp to [nowMs] and returns the current alpha. */
     fun advance(nowMs: Long): Float {
+        // Watchdog: inference/camera stalls may stop null results too. A
+        // face not seen for stallTimeoutMs is lost, so onDraw can fade the
+        // mask instead of leaving it frozen indefinitely.
+        if (facePresent && lastSeenMs >= 0 && nowMs - lastSeenMs > stallTimeoutMs) {
+            facePresent = false
+        }
         if (lastUpdateMs < 0) {
             lastUpdateMs = nowMs
             return alpha

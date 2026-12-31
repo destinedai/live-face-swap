@@ -8,7 +8,7 @@
   <img alt="Language: Kotlin" src="https://img.shields.io/badge/Kotlin-2.0-7f52ff"/>
   <img alt="AI: MediaPipe FaceLandmarker" src="https://img.shields.io/badge/AI-MediaPipe%20FaceLandmarker-0b1f2a"/>
   <img alt="Camera: CameraX" src="https://img.shields.io/badge/Camera-CameraX-4285f4"/>
-  <img alt="Offline: works fully offline" src="https://img.shields.io/badge/Offline-100%25-10b981"/>
+  <img alt="Android APK: works fully offline" src="https://img.shields.io/badge/Android%20APK-offline-10b981"/>
   <img alt="Privacy: on-device only" src="https://img.shields.io/badge/Privacy-on--device%20only-065f46"/>
 </p>
 
@@ -32,7 +32,7 @@ never leave your device.
 
 ## Features
 
-*Version 1.2.1 — clean camera-style interface, voice changer in Settings, seamless no-mesh-lines rendering, instant upload-to-swap sync.*
+*Version 1.3.0 — reliability fixes: front-camera mesh rendering, photo recognition that retries instead of rejecting ordinary photos (with approximate-alignment fallback), lower live-tracking latency, clean Natural voice bypass, voice/recording sync fixes, and web/PWA recording + mirroring fixes.*
 
 - **Real-time face swap like a camera** — full-screen preview with a clean,
   normal-camera interface: a big round shutter button with **Photo | Video**
@@ -42,6 +42,10 @@ never leave your device.
   (the gear), so nothing covers your face.
 - **AI face recognition from your photo** — upload a plain, front-facing photo
   (no filters or effects needed); the app finds and locks onto the face.
+  Recognition retries across orientation (including EXIF flip/transpose),
+  centre-crop, mirror and brightness/contrast variants, and if it still
+  cannot recognise the face it swaps with approximate centred alignment and
+  says so, instead of rejecting the photo outright.
 - **Expression sync** — the full 468-point face mesh (eyelids, brows, nose,
   lips) is warped every frame, so blinking, talking, smiling and head turns
   move the swapped face naturally. The mouth interior is left unmeshed, so
@@ -122,8 +126,10 @@ forms from this one repo:
 3. Launch **Face Swap** from your home screen — full-screen, with its own
    icon, just like an app. Allow camera access when asked.
 
-The web app has the same core experience (upload → face recognised → live
-swap that syncs with movement, mouth and blinking). The Android app is still
+The web app has the same core flow (upload → face recognised → live
+swap that syncs with movement, mouth and blinking) with a coarser ring mesh
+than Android's full 468-point warp, and its first load needs internet for the
+AI runtime/model (cached afterwards). The Android app is still
 the fastest and works fully offline; a true native iOS app would need an
 Apple Developer account and App Store/TestFlight distribution, so it is a
 future option rather than something bundled here.
@@ -144,7 +150,7 @@ gradle assembleDebug
 
 The FaceLandmarker model (`face_landmarker.task`, ~3.7 MB) is a binary asset,
 so it is not stored in git — the build downloads it once from Google's
-official MediaPipe model storage and bundles it into the APK. After that first
+official MediaPipe model storage, verifies its SHA-256 checksum, and bundles it into the APK. After that first
 build, everything (including the installed app) works offline.
 
 Every push to `main` also builds, tests and lints the APK in CI and
@@ -181,7 +187,12 @@ app/src/main/java/com/destinedai/livefaceswap/
 ├── CameraFrameAnalyzer.kt     # Frame conversion, rotation/mirroring, colour sampling
 ├── FaceSwapEngine.kt          # Engine interface (future backends slot in here)
 ├── FaceSwapOverlayView.kt     # Mesh warp, blending, pose-aware fading
-└── FaceMesh.kt                # 468-vertex mesh topology + face oval
+├── FaceMesh.kt                # 468-vertex mesh topology + face oval
+├── SwapLogic.kt               # Pure tested logic: culling, photo variants, fallback, A/V PTS
+├── VoiceChangerEngine.kt      # Mic → DSP → speaker/headphones, clip recording
+├── VoiceDsp.kt                # Phase-vocoder pitch/formant DSP + presets
+├── VideoRecorder.kt           # GL compositing + H.264/AAC MP4 recording
+└── RecordingLogic.kt          # Recording state machine + face presence
 ```
 
 ## Honest limitations
@@ -212,8 +223,9 @@ and smoothness win for now).
 [`sw.js`](sw.js) form an installable Progressive Web App for iPhone, iPad and
 any other device: home-screen icon, full-screen launch, cached app shell and
 AI runtime for fast repeat launches, pose-aware blending, mouth-interior
-hole, colour matching and adaptive smoothing — the same quality bar as the
-Android app, within browser limits. It is deployed to GitHub Pages by
+hole, colour matching and adaptive smoothing. Within browser limits it uses
+a coarser ring mesh than Android's full warp, and video recording includes
+the changed (or natural) voice where the browser supports MediaRecorder. It is deployed to GitHub Pages by
 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) (icons are
 generated during deployment by
 [`scripts/generate-icons.py`](scripts/generate-icons.py)).
@@ -225,6 +237,7 @@ The earlier desktop Python version lives in
 
 ## Privacy
 
-Camera permission only. Photos are chosen with the system Photo Picker (no
+Camera permission for the swap; microphone permission only when you switch
+on the voice changer or record video with sound. Photos are chosen with the system Photo Picker (no
 storage permission), captures are saved via MediaStore, and all AI processing
 happens on-device. Please only swap faces you have permission to use.

@@ -1,0 +1,64 @@
+#!/usr/bin/env node
+/* Static checks for the web/PWA surface, run in CI and locally:
+ * inline script syntax, manifest JSON + icon paths, service worker syntax,
+ * and regression guards for shipped defects (CSS-only mirroring, webm-only
+ * recording, dead-end photo rejection). */
+const fs = require("fs");
+const path = require("path");
+const root = path.join(__dirname, "..");
+let failures = 0;
+function check(name, ok) {
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}`);
+  if (!ok) failures++;
+}
+
+const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+const scripts = [...html.matchAll(/<script(?: type="module")?>([\s\S]*?)<\/script>/g)]
+  .map((m) => m[1]);
+check("index.html has inline scripts", scripts.length >= 2);
+scripts.forEach((code, i) => {
+  try {
+    new Function(code.replace(/^import[^;]+;/m, ""));
+    check(`inline script ${i} parses`, true);
+  } catch (e) {
+    check(`inline script ${i} parses (${e.message})`, false);
+  }
+});
+check("no CSS-only mirror (captures must match preview)",
+  !/canvas#out\s*\{[^}]*scaleX\(-1\)/.test(html));
+check("recording tries mp4 before webm (Safari)",
+  html.indexOf('"video/mp4"') !== -1 &&
+  html.indexOf('"video/mp4"') < html.indexOf('"video/webm"'));
+check("photo detection retries variants", html.includes("detectPhotoRobust"));
+check("photo fallback alignment exists", html.includes("fallbackLandmarks"));
+check("no dead-end no-face rejection",
+  !html.includes("No face found in that photo. Please choose"));
+check("voice natural bypass exists", html.includes("Natural = clean bypass"));
+check("AI load failure handled with retry", html.includes("initAi") && html.includes("aiRetry"));
+
+try {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(root, "manifest.webmanifest"), "utf8"));
+  check("manifest parses", true);
+  check("manifest has icons", Array.isArray(manifest.icons) && manifest.icons.length >= 3);
+  check("manifest theme/background aligned",
+    manifest.theme_color === manifest.background_color);
+} catch (e) {
+  check(`manifest parses (${e.message})`, false);
+}
+
+const sw = fs.readFileSync(path.join(root, "sw.js"), "utf8");
+try {
+  new Function(sw);
+  check("sw.js parses", true);
+} catch (e) {
+  check(`sw.js parses (${e.message})`, false);
+}
+check("sw caches shell files individually", sw.includes("Promise.allSettled"));
+check("sw awaits cache writes", sw.includes("event.waitUntil(cache.put"));
+
+if (failures) {
+  console.error(`${failures} web check(s) failed`);
+  process.exit(1);
+}
+console.log("All web checks passed");

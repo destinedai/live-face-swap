@@ -172,4 +172,64 @@ class VoiceDspTest {
         val rms = sqrt(sum / (output.size / 2))
         assertTrue("RMS out of sane range: $rms", rms in 0.01..0.7)
     }
+
+    @Test
+    fun naturalPresetIsCleanBypassNotVocoder() {
+        // Natural must be (delayed) identity, not phase-vocoder coloured.
+        val input = voiceLike(120.0, 1.0)
+        val output = runShifter(input, 0.0, 1.0)
+        var maxError = 0f
+        for (i in sampleRate / 2 until output.size) {
+            maxError = maxOf(maxError, abs(output[i] - input[i - 2048]))
+        }
+        assertTrue("natural bypass error too large: $maxError", maxError < 0.02f)
+    }
+
+    @Test
+    fun nanInputDoesNotPoisonOutput() {
+        val shifter = VoicePitchShifter(sampleRate = sampleRate)
+        shifter.setSettings(3.5, 1.08, brightness = 0.0, tremorDepth = 0.0)
+        val bad = FloatArray(512) { Float.NaN }
+        val out = FloatArray(512)
+        repeat(8) { shifter.process(bad, out, 512) }
+        val input = voiceLike(120.0, 0.5)
+        var peak = 0f
+        var offset = 0
+        val inChunk = FloatArray(512)
+        while (offset < input.size) {
+            val count = minOf(512, input.size - offset)
+            System.arraycopy(input, offset, inChunk, 0, count)
+            shifter.process(inChunk, out, count)
+            for (i in 0 until count) {
+                assertTrue("NaN after poisoned input", out[i].isFinite())
+                peak = maxOf(peak, abs(out[i]))
+            }
+            offset += count
+        }
+        assertTrue("no signal after NaN input: peak $peak", peak > 0.01f)
+    }
+
+    @Test
+    fun resetClearsPreviousVoiceTail() {
+        val shifter = VoicePitchShifter(sampleRate = sampleRate)
+        shifter.setSettings(3.5, 1.08, brightness = 0.0, tremorDepth = 0.0)
+        val input = voiceLike(120.0, 0.5)
+        val out = FloatArray(512)
+        var offset = 0
+        val inChunk = FloatArray(512)
+        while (offset < input.size) {
+            val count = minOf(512, input.size - offset)
+            System.arraycopy(input, offset, inChunk, 0, count)
+            shifter.process(inChunk, out, count)
+            offset += count
+        }
+        shifter.reset()
+        val silence = FloatArray(512)
+        var peak = 0f
+        repeat(16) {
+            shifter.process(silence, out, 512)
+            for (sample in out) peak = maxOf(peak, abs(sample))
+        }
+        assertTrue("reset left audible tail: peak $peak", peak < 0.01f)
+    }
 }

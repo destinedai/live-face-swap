@@ -14,8 +14,8 @@ android {
         applicationId = "com.destinedai.livefaceswap"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 5
+        versionName = "1.3.0"
 
         // MediaPipe ships native libraries for these ABIs. Restricting to them
         // keeps the APK as small as possible without losing real devices.
@@ -132,10 +132,32 @@ dependencies {
  * works fully offline and no photo or video ever leaves the phone.
  */
 val faceModelFile = layout.projectDirectory.file("src/main/assets/face_landmarker.task")
+
+/** SHA-256 of the pinned MediaPipe float16 FaceLandmarker model. */
+val faceModelSha256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+
+fun sha256(file: java.io.File): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
 val downloadFaceModel by tasks.registering {
-    description = "Downloads the MediaPipe FaceLandmarker model into assets if missing."
+    description = "Downloads and checksum-verifies the FaceLandmarker model into assets."
     outputs.file(faceModelFile)
-    onlyIf { !faceModelFile.asFile.exists() }
+    // Re-run when the bundled model is missing OR corrupt/truncated: the old
+    // onlyIf(!exists) bundled a broken model forever.
+    onlyIf {
+        val file = faceModelFile.asFile
+        !file.exists() || sha256(file) != faceModelSha256
+    }
     doLast {
         val target = faceModelFile.asFile
         target.parentFile.mkdirs()
@@ -144,8 +166,27 @@ val downloadFaceModel by tasks.registering {
                 "face_landmarker/float16/1/face_landmarker.task"
         )
         logger.lifecycle("Downloading FaceLandmarker model to ${target.path} …")
-        url.openStream().use { input ->
-            target.outputStream().use { output -> input.copyTo(output) }
+        // Download to a temp file, verify, then atomically replace: an
+        // interrupted download can never leave a truncated model bundled.
+        val temp = java.io.File(target.parentFile, target.name + ".tmp")
+        val connection = url.openConnection().apply {
+            connectTimeout = 30_000
+            readTimeout = 60_000
+        }
+        connection.getInputStream().use { input ->
+            temp.outputStream().use { output -> input.copyTo(output) }
+        }
+        val actual = sha256(temp)
+        if (actual != faceModelSha256) {
+            temp.delete()
+            throw GradleException(
+                "FaceLandmarker model checksum mismatch: expected " +
+                    "$faceModelSha256, got $actual"
+            )
+        }
+        if (!temp.renameTo(target)) {
+            temp.copyTo(target, overwrite = true)
+            temp.delete()
         }
     }
 }
