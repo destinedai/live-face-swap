@@ -15,8 +15,11 @@ import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
  * Owns the two MediaPipe FaceLandmarker instances:
  *
  *  - a LIVE_STREAM instance for camera frames (async, results via listener),
- *  - an IMAGE instance, created lazily, for recognising the face in the
- *    uploaded photo.
+ *  - an IMAGE instance for recognising the face in the uploaded photo.
+ *
+ * Both are created and warmed up at app start (see [warmUp]) so the first
+ * photo upload never pays model-load / GPU-shader-compile cost — upload to
+ * live swap is then just decode + one inference, milliseconds-scale.
  *
  * Both run fully on-device with the bundled `face_landmarker.task` model.
  * The GPU delegate is tried first (fastest on most phones) and we fall back
@@ -34,6 +37,18 @@ class FaceLandmarkerHelper(
     private var imageLandmarker: FaceLandmarker? = null
     private var lastTimestampMs = 0L
 
+    /** Guards landmarker creation so warm-up and a fast first upload race safely. */
+    private val createLock = Any()
+
+    /** Reused per-frame landmark buffer — no allocation in the hot path.
+     *  Safe because the result callback consumes it synchronously. */
+    private var liveFlat = FloatArray(0)
+
+    // Rolling live-inference timing, logged periodically for device tests.
+    private var inferenceCount = 0L
+    private var inferenceTotalMs = 0L
+    private var inferenceMaxMs = 0L
+
     /** True once the live-stream landmarker is ready. */
     val isReady: Boolean get() = liveLandmarker != null
 
@@ -44,8 +59,45 @@ class FaceLandmarkerHelper(
      */
     fun setupLive(): Boolean {
         if (liveLandmarker != null) return true
-        liveLandmarker = createLandmarker(RunningMode.LIVE_STREAM)
+        synchronized(createLock) {
+            if (liveLandmarker == null) {
+                liveLandmarker = createLandmarker(RunningMode.LIVE_STREAM)
+            }
+        }
         return liveLandmarker != null
+    }
+
+    /**
+     * Creates BOTH landmarkers and runs one tiny throwaway inference on
+     * each, so model loading and GPU shader compilation happen at app
+     * start in the background — not when she uploads her first photo.
+     * Call from a background thread. Returns true if live tracking is ready.
+     */
+    fun warmUp(): Boolean {
+        val started = SystemClock.uptimeMillis()
+        val liveOk = setupLive()
+        synchronized(createLock) {
+            if (imageLandmarker == null) {
+                imageLandmarker = createLandmarker(RunningMode.IMAGE)
+            }
+        }
+        // Compile the inference path now with a tiny blank frame. The
+        // IMAGE result is discarded; the LIVE_STREAM one reports "no
+        // face", which the UI already handles gracefully.
+        try {
+            val blank = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+            imageLandmarker?.detect(BitmapImageBuilder(blank).build())
+            detectLive(blank)
+            blank.recycle()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Warm-up inference failed (non-fatal)", t)
+        }
+        Log.i(
+            TAG,
+            "Warm-up done in ${SystemClock.uptimeMillis() - started}ms " +
+                "(live=$liveOk, image=${imageLandmarker != null})"
+        )
+        return liveOk
     }
 
     private fun createLandmarker(mode: RunningMode): FaceLandmarker? {
@@ -60,9 +112,12 @@ class FaceLandmarkerHelper(
                     .setBaseOptions(baseOptions)
                     .setRunningMode(mode)
                     .setNumFaces(1)
-                    .setMinFaceDetectionConfidence(0.5f)
-                    .setMinFacePresenceConfidence(0.5f)
-                    .setMinTrackingConfidence(0.5f)
+                    // Slightly below the 0.5 defaults: reacquires the face
+                    // a frame sooner after it leaves/returns, while still
+                    // rejecting background false locks in practice.
+                    .setMinFaceDetectionConfidence(0.45f)
+                    .setMinFacePresenceConfidence(0.45f)
+                    .setMinTrackingConfidence(0.45f)
                 if (mode == RunningMode.LIVE_STREAM) {
                     optionsBuilder
                         .setResultListener { result, _ -> handleLiveResult(result) }
@@ -82,13 +137,30 @@ class FaceLandmarkerHelper(
     }
 
     private fun handleLiveResult(result: FaceLandmarkerResult) {
+        // Inference latency: frame timestamp -> result delivered. Logged
+        // as a rolling average so a device test can report real numbers
+        // from logcat (tag FaceLandmarkerHelper) with no debug UI.
+        val inferenceMs = SystemClock.uptimeMillis() - result.timestampMs()
+        if (inferenceMs in 0..1000) {
+            inferenceCount++
+            inferenceTotalMs += inferenceMs
+            if (inferenceMs > inferenceMaxMs) inferenceMaxMs = inferenceMs
+            if (inferenceCount % 90L == 0L) {
+                Log.i(
+                    TAG,
+                    "Live inference avg ${inferenceTotalMs / inferenceCount}ms " +
+                        "max ${inferenceMaxMs}ms over $inferenceCount frames"
+                )
+            }
+        }
         val faces = result.faceLandmarks()
         if (faces.isEmpty()) {
             onLiveResult(null, 0, 0)
             return
         }
         val points = faces[0]
-        val flat = FloatArray(points.size * 2)
+        if (liveFlat.size != points.size * 2) liveFlat = FloatArray(points.size * 2)
+        val flat = liveFlat
         for (i in points.indices) {
             flat[i * 2] = points[i].x()
             flat[i * 2 + 1] = points[i].y()
@@ -133,7 +205,11 @@ class FaceLandmarkerHelper(
      */
     fun detectInPhoto(bitmap: Bitmap): FloatArray? {
         if (imageLandmarker == null) {
-            imageLandmarker = createLandmarker(RunningMode.IMAGE)
+            synchronized(createLock) {
+                if (imageLandmarker == null) {
+                    imageLandmarker = createLandmarker(RunningMode.IMAGE)
+                }
+            }
         }
         val landmarker = imageLandmarker ?: return null
         return try {

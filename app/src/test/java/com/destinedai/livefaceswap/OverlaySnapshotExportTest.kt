@@ -166,6 +166,24 @@ class OverlaySnapshotExportTest {
                 }
                 assertTrue("mouth interior unmeshed", mouthTriangles == 0)
                 assertTrue("mesh has triangles", snapshot.indices.size > 2000)
+                // No visible triangulation: every interior vertex (inside
+                // 80% of the face ellipse) must be fully opaque and
+                // uniform, so alpha interpolation can never draw the
+                // triangle pattern across the face. Only the boundary
+                // band feathers.
+                var interiorCount = 0
+                for (i in 0 until FaceMesh.VERTEX_COUNT) {
+                    val ex = (snapshot.vertices[i * 2] - 0.5f) / 0.315f
+                    val ey = (snapshot.vertices[i * 2 + 1] - 0.5f) / 0.40f
+                    if (ex * ex + ey * ey < 0.64f) {
+                        interiorCount++
+                        assertTrue(
+                            "interior vertex $i alpha ${snapshot.alphas[i]}",
+                            snapshot.alphas[i] > 0.99f
+                        )
+                    }
+                }
+                assertTrue("interior sampled", interiorCount > 100)
 
                 // Export for off-device visual rendering, when asked.
                 System.getenv("SCREENSHOT_DIR")?.let { dir ->

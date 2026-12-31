@@ -5,6 +5,7 @@ import android.content.ContentValues
 import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.os.Handler
+import android.os.SystemClock
 import android.os.Looper
 import android.os.StatFs
 import android.view.HapticFeedbackConstants
@@ -27,6 +28,10 @@ import android.util.Size
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageButton
+import android.widget.Switch
+import android.view.ViewOutlineProvider
+import android.graphics.Outline
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -45,6 +50,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -68,9 +74,28 @@ class MainActivity : ComponentActivity() {
     private lateinit var overlayView: FaceSwapOverlayView
     private lateinit var statusText: TextView
     private lateinit var enableCameraButton: Button
-    private lateinit var swapButton: Button
-    private lateinit var voicePanel: View
-    private lateinit var voiceButton: Button
+    private lateinit var swapToggleButton: ImageButton
+    private lateinit var settingsOverlay: View
+    private lateinit var settingsSheet: View
+    private lateinit var voiceSwitch: Switch
+    private lateinit var swapSwitch: Switch
+    private lateinit var faceButton: View
+    private lateinit var faceThumbnail: ImageView
+    private lateinit var faceIcon: ImageView
+    private lateinit var faceHint: View
+    private lateinit var shutterButton: View
+    private lateinit var shutterInner: View
+    private lateinit var modePhoto: TextView
+    private lateinit var modeVideo: TextView
+    private var videoMode = true
+    private var voiceEnabled = false
+    private var suppressSwitchEvents = false
+    private var faceLockedAnnounced = false
+    private val statusHandler = Handler(Looper.getMainLooper())
+    private val hideStatusRunnable = Runnable {
+        statusText.animate().alpha(0f).setDuration(350L)
+            .withEndAction { statusText.visibility = View.GONE }.start()
+    }
     private lateinit var recordVoiceButton: Button
     private lateinit var pitchSlider: SeekBar
     private lateinit var toneSlider: SeekBar
@@ -78,11 +103,11 @@ class MainActivity : ComponentActivity() {
     private var selectedVoicePreset: VoicePreset = VoicePreset.ALL[0]
     private lateinit var voiceEngine: VoiceChangerEngine
     private lateinit var videoRecorder: VideoRecorder
-    private lateinit var recordVideoButton: Button
     private lateinit var recordingTimer: TextView
     private lateinit var lastCaptureThumbnail: ImageView
     private lateinit var shutterFlash: View
-    private lateinit var torchButton: Button
+    private lateinit var torchButton: ImageButton
+    private lateinit var flipButton: ImageButton
     private var camera: Camera? = null
     private var torchOn = false
     private var lastCaptureUri: Uri? = null
@@ -106,6 +131,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var landmarkerHelper: FaceLandmarkerHelper
     private lateinit var cameraExecutor: ExecutorService
     private lateinit var backgroundExecutor: ExecutorService
+
+    /** Photo decode/recognition only — never queued behind other work. */
+    private lateinit var photoExecutor: ExecutorService
 
     @Volatile
     private var lensFacing = CameraSelector.LENS_FACING_FRONT
@@ -162,21 +190,31 @@ class MainActivity : ComponentActivity() {
         overlayView = findViewById(R.id.overlayView)
         statusText = findViewById(R.id.statusText)
         enableCameraButton = findViewById(R.id.enableCameraButton)
-        swapButton = findViewById(R.id.swapButton)
-        voicePanel = findViewById(R.id.voicePanel)
-        voiceButton = findViewById(R.id.voiceButton)
+        swapToggleButton = findViewById(R.id.swapToggleButton)
+        settingsOverlay = findViewById(R.id.settingsOverlay)
+        settingsSheet = findViewById(R.id.settingsSheet)
+        voiceSwitch = findViewById(R.id.voiceSwitch)
+        swapSwitch = findViewById(R.id.swapSwitch)
+        faceButton = findViewById(R.id.faceButton)
+        faceThumbnail = findViewById(R.id.faceThumbnail)
+        faceIcon = findViewById(R.id.faceIcon)
+        faceHint = findViewById(R.id.faceHint)
+        shutterButton = findViewById(R.id.shutterButton)
+        shutterInner = findViewById(R.id.shutterInner)
+        modePhoto = findViewById(R.id.modePhoto)
+        modeVideo = findViewById(R.id.modeVideo)
         recordVoiceButton = findViewById(R.id.recordVoiceButton)
         pitchSlider = findViewById(R.id.pitchSlider)
         toneSlider = findViewById(R.id.toneSlider)
         voiceEngine = VoiceChangerEngine(this)
         videoRecorder = VideoRecorder(this) { overlayView.meshSnapshot() }
-        recordVideoButton = findViewById(R.id.recordVideoButton)
         recordingTimer = findViewById(R.id.recordingTimer)
         lastCaptureThumbnail = findViewById(R.id.lastCaptureThumbnail)
         shutterFlash = findViewById(R.id.shutterFlash)
         torchButton = findViewById(R.id.torchButton)
         setupVoicePanel()
-        recordVideoButton.setOnClickListener { toggleVideoRecording() }
+        setupCameraChrome()
+        shutterButton.setOnClickListener { onShutterTapped() }
         lastCaptureThumbnail.setOnClickListener { shareLastCapture() }
         torchButton.setOnClickListener { toggleTorch() }
         overlayView.setOnTouchListener { _, event ->
@@ -190,6 +228,7 @@ class MainActivity : ComponentActivity() {
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         backgroundExecutor = Executors.newSingleThreadExecutor()
+        photoExecutor = Executors.newSingleThreadExecutor()
 
         landmarkerHelper = FaceLandmarkerHelper(
             context = this,
@@ -208,18 +247,14 @@ class MainActivity : ComponentActivity() {
             }
         )
 
-        findViewById<Button>(R.id.uploadButton).setOnClickListener {
+        faceButton.setOnClickListener {
             pickPhoto.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
             )
         }
-        swapButton.setOnClickListener {
-            swapEngine.swapEnabled = !swapEngine.swapEnabled
-            swapButton.text = getString(
-                if (swapEngine.swapEnabled) R.string.action_swap_on else R.string.action_swap_off
-            )
-        }
-        findViewById<Button>(R.id.flipButton).setOnClickListener {
+        swapToggleButton.setOnClickListener { setSwapEnabled(!swapEngine.swapEnabled) }
+        flipButton = findViewById(R.id.flipButton)
+        flipButton.setOnClickListener {
             if (videoRecorder.isBusy) {
                 Toast.makeText(this, R.string.recording_flip_disabled, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
@@ -236,14 +271,15 @@ class MainActivity : ComponentActivity() {
                 if (lensFacing == CameraSelector.LENS_FACING_BACK) View.VISIBLE else View.GONE
             startCamera()
         }
-        findViewById<Button>(R.id.captureButton).setOnClickListener { captureStill() }
         enableCameraButton.setOnClickListener {
             requestCameraPermission.launch(Manifest.permission.CAMERA)
         }
 
-        // Load the AI model off the main thread, then guide the user.
+        // Warm up BOTH AI landmarkers (model load + first inference) off
+        // the main thread at app start, so her first photo upload is
+        // instant — decode + one inference, no model-load wait.
         backgroundExecutor.execute {
-            val ok = landmarkerHelper.setupLive()
+            val ok = landmarkerHelper.warmUp()
             runOnUiThread {
                 modelReady = ok
                 if (ok) updateStatus() else setStatus(R.string.status_model_failed)
@@ -276,6 +312,10 @@ class MainActivity : ComponentActivity() {
         if (::voiceEngine.isInitialized && voiceEngine.isRunning) {
             voiceEngine.stop()
             recordVoiceButton.text = getString(R.string.voice_record)
+            voiceEnabled = false
+            suppressSwitchEvents = true
+            voiceSwitch.isChecked = false
+            suppressSwitchEvents = false
         }
     }
 
@@ -285,6 +325,7 @@ class MainActivity : ComponentActivity() {
         landmarkerHelper.close()
         cameraExecutor.shutdown()
         backgroundExecutor.shutdown()
+        photoExecutor.shutdown()
     }
 
     // --- Voice changer -------------------------------------------------------
@@ -294,20 +335,44 @@ class MainActivity : ComponentActivity() {
             .getString(PREF_VOICE_PRESET, null)
         selectedVoicePreset = VoicePreset.ALL.firstOrNull { it.name == savedPreset }
             ?: VoicePreset.ALL[0]
-        val presetRow = findViewById<LinearLayout>(R.id.voicePresetRow)
-        for (preset in VoicePreset.ALL) {
-            val chip = Button(this).apply {
-                text = preset.name
-                isAllCaps = false
-                textSize = 14f
+        // All eight presets visible at once in two wrapped rows — no
+        // hidden horizontal scrolling in a settings sheet.
+        val presetRows = findViewById<LinearLayout>(R.id.voicePresetRows)
+        val density = resources.displayMetrics.density
+        for (rowPresets in VoicePreset.ALL.chunked(4)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = (8 * resources.displayMetrics.density).toInt() }
-                setOnClickListener { selectVoicePreset(preset) }
+                ).apply { topMargin = (8 * density).toInt() }
             }
-            voicePresetButtons.add(chip)
-            presetRow.addView(chip)
+            for ((index, preset) in rowPresets.withIndex()) {
+                val chip = Button(this).apply {
+                    text = preset.name
+                    isAllCaps = false
+                    textSize = 12.5f
+                    maxLines = 2
+                    includeFontPadding = false
+                    setPadding(2, 4, 2, 4)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, (48 * density).toInt(), 1f
+                    ).apply {
+                        if (index < rowPresets.lastIndex) {
+                            marginEnd = (8 * density).toInt()
+                        }
+                    }
+                    setOnClickListener {
+                        selectVoicePreset(preset)
+                        // Choosing a tone means she wants to hear it: turn
+                        // the changer on if it was off.
+                        if (!voiceEnabled) setVoiceEnabled(true)
+                    }
+                }
+                voicePresetButtons.add(chip)
+                row.addView(chip)
+            }
+            presetRows.addView(row)
         }
         refreshVoicePresetChips()
         pitchSlider.progress =
@@ -329,25 +394,11 @@ class MainActivity : ComponentActivity() {
         pitchSlider.setOnSeekBarChangeListener(sliderListener)
         toneSlider.setOnSeekBarChangeListener(sliderListener)
 
-        voiceButton.setOnClickListener {
-            if (voicePanel.visibility == View.VISIBLE) {
-                voicePanel.visibility = View.GONE
-                voiceEngine.stop()
-                recordVoiceButton.text = getString(R.string.voice_record)
-                Toast.makeText(this, R.string.voice_off, Toast.LENGTH_SHORT).show()
-            } else {
-                voicePanel.visibility = View.VISIBLE
-                if (ContextCompat.checkSelfPermission(
-                        this, Manifest.permission.RECORD_AUDIO
-                    ) == PackageManager.PERMISSION_GRANTED
-                ) {
-                    startVoiceChanger()
-                } else {
-                    // Microphone permission is asked only now, when she first
-                    // switches the voice changer on — never at app launch.
-                    requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
-                }
-            }
+        voiceSwitch.setOnCheckedChangeListener { _, checked ->
+            if (!suppressSwitchEvents) setVoiceEnabled(checked)
+        }
+        swapSwitch.setOnCheckedChangeListener { _, checked ->
+            if (!suppressSwitchEvents) setSwapEnabled(checked)
         }
 
         recordVoiceButton.setOnClickListener {
@@ -392,7 +443,7 @@ class MainActivity : ComponentActivity() {
         for ((index, chip) in voicePresetButtons.withIndex()) {
             val selected = VoicePreset.ALL[index] == selectedVoicePreset
             chip.setBackgroundResource(
-                if (selected) R.drawable.bg_button_primary else R.drawable.bg_button_secondary
+                if (selected) R.drawable.bg_chip_selected else R.drawable.bg_chip
             )
             chip.setTextColor(
                 ContextCompat.getColor(
@@ -405,10 +456,235 @@ class MainActivity : ComponentActivity() {
     private fun startVoiceChanger() {
         voiceEngine.applyPreset(selectedVoicePreset)
         if (voiceEngine.start()) {
+            voiceEnabled = true
+            suppressSwitchEvents = true
+            voiceSwitch.isChecked = true
+            suppressSwitchEvents = false
             Toast.makeText(this, R.string.voice_on, Toast.LENGTH_SHORT).show()
         } else {
+            voiceEnabled = false
+            suppressSwitchEvents = true
+            voiceSwitch.isChecked = false
+            suppressSwitchEvents = false
             Toast.makeText(this, R.string.voice_start_failed, Toast.LENGTH_LONG).show()
         }
+    }
+
+    /** Voice changer on/off, driven by the settings switch. */
+    private fun setVoiceEnabled(enabled: Boolean) {
+        if (enabled) {
+            if (ContextCompat.checkSelfPermission(
+                    this, Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+            ) {
+                startVoiceChanger()
+            } else {
+                // Microphone permission is asked only now, when she first
+                // switches the voice changer on — never at app launch.
+                suppressSwitchEvents = true
+                voiceSwitch.isChecked = false
+                suppressSwitchEvents = false
+                requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        } else {
+            voiceEnabled = false
+            if (videoRecorder.isBusy) {
+                // Keep the engine feeding the recording, in her natural voice.
+                voiceEngine.applyPreset(VoicePreset.ALL[0])
+            } else {
+                voiceEngine.stop()
+                recordVoiceButton.text = getString(R.string.voice_record)
+            }
+            Toast.makeText(this, R.string.voice_off, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Swap on/off, kept in sync between the top icon and settings. */
+    private fun setSwapEnabled(enabled: Boolean) {
+        swapEngine.swapEnabled = enabled
+        swapToggleButton.setBackgroundResource(
+            if (enabled) R.drawable.bg_circle_button_active
+            else R.drawable.bg_circle_button
+        )
+        swapToggleButton.alpha = if (enabled) 1f else 0.55f
+        swapToggleButton.contentDescription = getString(
+            if (enabled) R.string.action_swap_off else R.string.action_swap_on
+        )
+        suppressSwitchEvents = true
+        swapSwitch.isChecked = enabled
+        suppressSwitchEvents = false
+    }
+
+    // --- Camera chrome (top icons, shutter, modes, settings sheet) ----------
+
+    private fun setupCameraChrome() {
+        findViewById<ImageButton>(R.id.settingsButton).setOnClickListener {
+            showSettings(true)
+        }
+        findViewById<View>(R.id.settingsScrim).setOnClickListener { showSettings(false) }
+        onBackPressedDispatcher.addCallback(this,
+            object : androidx.activity.OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (settingsOverlay.visibility == View.VISIBLE) {
+                        showSettings(false)
+                    } else {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+            })
+        modePhoto.setOnClickListener { setVideoMode(false) }
+        modeVideo.setOnClickListener { setVideoMode(true) }
+        setVideoMode(true)
+        // Round-crop the uploaded-face thumbnail inside its ring.
+        faceThumbnail.clipToOutline = true
+        faceThumbnail.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setOval(0, 0, view.width, view.height)
+            }
+        }
+        startFacePulse()
+    }
+
+    private fun showSettings(show: Boolean) {
+        if (show) {
+            settingsOverlay.visibility = View.VISIBLE
+            settingsSheet.post {
+                settingsSheet.translationY = settingsSheet.height.toFloat()
+                settingsSheet.animate().translationY(0f).setDuration(260L).start()
+            }
+        } else {
+            settingsSheet.animate()
+                .translationY(settingsSheet.height.toFloat())
+                .setDuration(220L)
+                .withEndAction { settingsOverlay.visibility = View.GONE }
+                .start()
+        }
+    }
+
+    private fun setVideoMode(video: Boolean) {
+        if (videoRecorder.isBusy) return
+        videoMode = video
+        modeVideo.setTextColor(
+            ContextCompat.getColor(
+                this, if (video) R.color.on_surface else R.color.on_surface_muted
+            )
+        )
+        modePhoto.setTextColor(
+            ContextCompat.getColor(
+                this, if (video) R.color.on_surface_muted else R.color.on_surface
+            )
+        )
+        modeVideo.typeface = if (video) {
+            android.graphics.Typeface.DEFAULT_BOLD
+        } else {
+            android.graphics.Typeface.DEFAULT
+        }
+        modePhoto.typeface = if (video) {
+            android.graphics.Typeface.DEFAULT
+        } else {
+            android.graphics.Typeface.DEFAULT_BOLD
+        }
+        shutterInner.setBackgroundResource(
+            if (video) R.drawable.bg_shutter_video else R.drawable.bg_shutter_photo
+        )
+        shutterButton.contentDescription = getString(
+            if (video) R.string.action_record_video else R.string.action_capture
+        )
+    }
+
+    private fun onShutterTapped() {
+        // A little press feedback, like a real shutter.
+        shutterButton.animate().scaleX(0.92f).scaleY(0.92f).setDuration(70L)
+            .withEndAction {
+                shutterButton.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+            }.start()
+        shutterButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        if (videoMode || videoRecorder.isRecording) toggleVideoRecording()
+        else captureStill()
+    }
+
+    /**
+     * Gentle pulse on the face button until a photo is added. Finite
+     * (a few pulses, then rest) — an endless animation would waste battery
+     * and keep the frame clock busy for no benefit; the hint pill remains.
+     */
+    private fun startFacePulse(remaining: Int = 6) {
+        val pulse = findViewById<View>(R.id.facePulse)
+        if (sourceBitmap != null || remaining <= 0) {
+            pulse.visibility = View.GONE
+            return
+        }
+        pulse.visibility = View.VISIBLE
+        pulse.scaleX = 1f
+        pulse.scaleY = 1f
+        pulse.alpha = 0.7f
+        pulse.animate().scaleX(1.22f).scaleY(1.22f).alpha(0f).setDuration(1100L)
+            .withEndAction { startFacePulse(remaining - 1) }.start()
+    }
+
+    /** A photo was recognised: face button becomes its round thumbnail. */
+    private fun onSourceFaceLoaded(bitmap: Bitmap) {
+        val side = minOf(bitmap.width, bitmap.height)
+        val thumb = Bitmap.createBitmap(
+            bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side
+        )
+        val scaled = Bitmap.createScaledBitmap(thumb, 180, 180, true)
+        if (thumb !== bitmap && thumb !== scaled) thumb.recycle()
+        // Circular-mask the bitmap itself so the round thumbnail is round
+        // on every device/render path, not just where outline clipping runs.
+        val round = Bitmap.createBitmap(180, 180, Bitmap.Config.ARGB_8888)
+        val roundCanvas = Canvas(round)
+        val circlePaint = android.graphics.Paint(
+            android.graphics.Paint.ANTI_ALIAS_FLAG
+        )
+        roundCanvas.drawCircle(90f, 90f, 90f, circlePaint)
+        circlePaint.xfermode = android.graphics.PorterDuffXfermode(
+            android.graphics.PorterDuff.Mode.SRC_IN
+        )
+        roundCanvas.drawBitmap(scaled, 0f, 0f, circlePaint)
+        scaled.recycle()
+        faceThumbnail.setImageBitmap(round)
+        faceThumbnail.visibility = View.VISIBLE
+        faceThumbnail.setBackgroundResource(R.drawable.bg_face_ring_active)
+        faceIcon.visibility = View.GONE
+        faceButton.contentDescription = getString(R.string.action_change_photo)
+        faceHint.animate().alpha(0f).setDuration(300L)
+            .withEndAction { faceHint.visibility = View.GONE }.start()
+        findViewById<View>(R.id.facePulse).visibility = View.GONE
+    }
+
+    /** Dim the chrome while recording so the scene stays the hero. */
+    private fun setRecordingChrome(recording: Boolean) {
+        val alpha = if (recording) 0.35f else 1f
+        for (view in listOf<View>(
+            faceButton, flipButton, modePhoto, modeVideo, swapToggleButton
+        )) {
+            view.animate().alpha(alpha).setDuration(250L).start()
+            view.isEnabled = !recording
+        }
+        findViewById<View>(R.id.settingsButton).animate()
+            .alpha(alpha).setDuration(250L).start()
+        findViewById<View>(R.id.settingsButton).isEnabled = !recording
+        if (recording) {
+            statusText.visibility = View.GONE
+            shutterInner.setBackgroundResource(R.drawable.bg_shutter_recording)
+            val size = (30 * resources.displayMetrics.density).toInt()
+            shutterInner.layoutParams = shutterInner.layoutParams.apply {
+                width = size
+                height = size
+            }
+            shutterButton.contentDescription =
+                getString(R.string.action_stop_recording)
+        } else {
+            val size = (64 * resources.displayMetrics.density).toInt()
+            shutterInner.layoutParams = shutterInner.layoutParams.apply {
+                width = size
+                height = size
+            }
+            setVideoMode(videoMode)
+        }
+        shutterInner.requestLayout()
     }
 
     private fun saveVoiceClip(clip: File): Boolean {
@@ -524,15 +800,23 @@ class MainActivity : ComponentActivity() {
     /** Handles the picked photo: decode, recognise the face, lock it in. */
     private fun onPhotoPicked(uri: Uri) {
         setStatus(R.string.status_recognising)
-        backgroundExecutor.execute {
+        val pickedAtMs = SystemClock.uptimeMillis()
+        photoExecutor.execute {
             val bitmap = decodePhoto(uri)
+            val decodedMs = SystemClock.uptimeMillis() - pickedAtMs
             if (bitmap == null) {
                 runOnUiThread { setStatus(R.string.status_no_face_photo) }
                 return@execute
             }
-            // Make sure the model is ready even if she uploads very quickly.
-            if (!landmarkerHelper.isReady) landmarkerHelper.setupLive()
+            // Warm-up at app start means the model is already ready; this
+            // is only a safety net for an upload in the first moments.
+            if (!landmarkerHelper.isReady) landmarkerHelper.warmUp()
             val landmarks = landmarkerHelper.detectInPhoto(bitmap)
+            Log.i(
+                TAG,
+                "Upload: decode ${decodedMs}ms, recognised in " +
+                    "${SystemClock.uptimeMillis() - pickedAtMs}ms total"
+            )
             if (landmarks == null) {
                 bitmap.recycle()
                 runOnUiThread { setStatus(R.string.status_no_face_photo) }
@@ -543,8 +827,9 @@ class MainActivity : ComponentActivity() {
                 val previous = sourceBitmap
                 sourceBitmap = bitmap
                 swapEngine.setSource(bitmap, landmarks, averageColor)
-                swapEngine.swapEnabled = true
-                swapButton.text = getString(R.string.action_swap_on)
+                setSwapEnabled(true)
+                faceLockedAnnounced = false
+                onSourceFaceLoaded(bitmap)
                 if (previous != null && previous !== bitmap) previous.recycle()
                 updateStatus()
             }
@@ -558,10 +843,12 @@ class MainActivity : ComponentActivity() {
      */
     private fun decodePhoto(uri: Uri): Bitmap? {
         return try {
+            // Read the photo bytes once; bounds, pixels and EXIF all come
+            // from memory instead of three provider stream opens.
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return null
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, bounds)
-            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
             var sampleSize = 1
@@ -574,12 +861,11 @@ class MainActivity : ComponentActivity() {
                 inSampleSize = sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            var bitmap = contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, options)
-            } ?: return null
+            var bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                ?: return null
 
             // Honour EXIF orientation (photos from the gallery are often rotated).
-            val rotation = contentResolver.openInputStream(uri)?.use { stream ->
+            val rotation = ByteArrayInputStream(bytes).use { stream ->
                 when (ExifInterface(stream).getAttributeInt(
                     ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
                 )) {
@@ -588,7 +874,7 @@ class MainActivity : ComponentActivity() {
                     ExifInterface.ORIENTATION_ROTATE_270 -> 270f
                     else -> 0f
                 }
-            } ?: 0f
+            }
             if (rotation != 0f) {
                 val matrix = Matrix().apply { postRotate(rotation) }
                 val rotated = Bitmap.createBitmap(
@@ -638,7 +924,7 @@ class MainActivity : ComponentActivity() {
         // want a photo of the moment.
         shutterFlash.alpha = 0.85f
         shutterFlash.animate().alpha(0f).setDuration(220L).start()
-        recordVideoButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        shutterButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         val previewBitmap = previewView.bitmap
         if (previewBitmap == null || overlayView.width == 0 || overlayView.height == 0) {
             Toast.makeText(this, R.string.capture_failed, Toast.LENGTH_LONG).show()
@@ -716,24 +1002,41 @@ class MainActivity : ComponentActivity() {
 
     private fun updateStatus() {
         when {
-            !modelReady -> setStatus(R.string.status_loading_model)
-            !swapEngine.hasSource -> setStatus(R.string.status_upload_photo)
-            cameraFaceSeen -> setStatus(R.string.status_face_locked)
-            else -> setStatus(R.string.status_no_face_camera)
+            !modelReady -> setStatus(R.string.status_loading_model, sticky = true)
+            // No photo yet: the hint by the face button guides her; no banner.
+            !swapEngine.hasSource -> hideStatus()
+            cameraFaceSeen -> {
+                // Announce the lock once, then get out of the way — dropping
+                // the phone and coming back must not flash messages.
+                if (!faceLockedAnnounced) {
+                    faceLockedAnnounced = true
+                    setStatus(R.string.status_face_locked)
+                }
+            }
+            else -> Unit // face out of frame: blend silently, no nagging pill
         }
     }
 
-    private fun setStatus(resId: Int) {
-        if (resId == lastStatusRes) return
+    private fun setStatus(resId: Int, sticky: Boolean = false) {
         lastStatusRes = resId
+        statusHandler.removeCallbacks(hideStatusRunnable)
+        statusText.animate().cancel()
         statusText.text = getString(resId)
+        statusText.visibility = View.VISIBLE
+        statusText.alpha = 1f
+        if (!sticky) statusHandler.postDelayed(hideStatusRunnable, 3200L)
+    }
+
+    private fun hideStatus() {
+        statusHandler.removeCallbacks(hideStatusRunnable)
+        statusText.visibility = View.GONE
     }
 
     // --- Video recording -------------------------------------------------------
 
     private fun toggleVideoRecording() {
         if (videoRecorder.isRecording) {
-            recordVideoButton.isEnabled = false
+            shutterButton.isEnabled = false
             videoRecorder.stop()
             return
         }
@@ -786,16 +1089,15 @@ class MainActivity : ComponentActivity() {
             withAudio = withAudio,
             onStarted = {
                 runOnUiThread {
-                    recordVideoButton.text = getString(R.string.action_stop_recording)
-                    recordVideoButton.setBackgroundResource(R.drawable.bg_button_recording)
+                    shutterButton.isEnabled = true
+                    setRecordingChrome(true)
                     recordingTimer.visibility = View.VISIBLE
                     recordingTimer.text = "● 0:00"
                     timerHandler.removeCallbacks(timerRunnable)
                     timerHandler.post(timerRunnable)
-                    recordVideoButton.performHapticFeedback(
+                    shutterButton.performHapticFeedback(
                         HapticFeedbackConstants.VIRTUAL_KEY
                     )
-                    Toast.makeText(this, R.string.recording_started, Toast.LENGTH_SHORT).show()
                 }
             },
             onFinished = { file ->
@@ -817,9 +1119,8 @@ class MainActivity : ComponentActivity() {
     private fun onRecordingFinished(file: File?) {
         timerHandler.removeCallbacks(timerRunnable)
         recordingTimer.visibility = View.GONE
-        recordVideoButton.isEnabled = true
-        recordVideoButton.text = getString(R.string.action_record_video)
-        recordVideoButton.setBackgroundResource(R.drawable.bg_button_record)
+        shutterButton.isEnabled = true
+        setRecordingChrome(false)
         cleanupRecordingAudio()
         if (file == null) {
             Toast.makeText(this, R.string.recording_failed, Toast.LENGTH_LONG).show()
@@ -837,7 +1138,7 @@ class MainActivity : ComponentActivity() {
                         lastCaptureThumbnail.setImageBitmap(thumbnailBitmap)
                         lastCaptureThumbnail.visibility = View.VISIBLE
                     }
-                    recordVideoButton.performHapticFeedback(
+                    shutterButton.performHapticFeedback(
                         HapticFeedbackConstants.VIRTUAL_KEY
                     )
                 }
@@ -854,9 +1155,7 @@ class MainActivity : ComponentActivity() {
     private fun cleanupRecordingAudio() {
         voiceEngine.audioTap = null
         voiceEngine.monitorMuted = false
-        if (!voiceWasRunningBeforeRecording && voiceEngine.isRunning &&
-            voicePanel.visibility != View.VISIBLE
-        ) {
+        if (!voiceWasRunningBeforeRecording && voiceEngine.isRunning && !voiceEnabled) {
             voiceEngine.stop()
         }
         // If the changer was on, restore her chosen preset (recording with
@@ -934,6 +1233,10 @@ class MainActivity : ComponentActivity() {
         val control = camera?.cameraControl ?: return
         torchOn = !torchOn
         control.enableTorch(torchOn)
+        torchButton.setBackgroundResource(
+            if (torchOn) R.drawable.bg_circle_button_active
+            else R.drawable.bg_circle_button
+        )
         torchButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
     }
 
@@ -978,6 +1281,7 @@ class MainActivity : ComponentActivity() {
         val landmarks = syntheticLandmarks(0.5f, 0.5f, 0.34f)
         sourceBitmap = source
         swapEngine.setSource(source, landmarks, Color.rgb(232, 184, 150))
+        onSourceFaceLoaded(source)
         cameraFaceSeen = true
         val handler = Handler(Looper.getMainLooper())
         var tick = 0

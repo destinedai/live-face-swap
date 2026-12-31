@@ -75,8 +75,8 @@ class RecordingStateMachine {
  * Time is supplied by the caller (milliseconds, monotonic) for testability.
  */
 class FacePresenceTracker(
-    /** How long the blend-in ramp takes once a face is seen. ~5 frames. */
-    private val blendInMs: Long = 160L,
+    /** How long the blend-in ramp takes once a face is seen. ~4 frames. */
+    private val blendInMs: Long = 120L,
     /** How long the fade-out takes once the face is lost. Fast: no lingering mask. */
     private val fadeOutMs: Long = 130L,
     /** Brief dropouts shorter than this keep tracking (blink of the detector). */
@@ -147,7 +147,7 @@ class FacePresenceTracker(
 
     companion object {
         /** Alpha on the first reacquired frame — visible immediately, not a pop. */
-        const val BLEND_IN_FLOOR = 0.45f
+        const val BLEND_IN_FLOOR = 0.55f
 
         /**
          * Centroid jump (normalised frame units) above which a still-tracked

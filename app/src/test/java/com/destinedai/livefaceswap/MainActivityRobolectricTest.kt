@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.view.View
-import android.widget.Button
 import androidx.test.core.app.ActivityScenario
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -32,19 +31,40 @@ import org.robolectric.annotation.GraphicsMode
 class MainActivityRobolectricTest {
 
     @Test
-    fun `activity launches with recording and capture controls`() {
+    fun `activity launches with camera chrome controls`() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
-                val record = activity.findViewById<Button>(R.id.recordVideoButton)
-                assertNotNull(record)
-                assertTrue(record.text.contains("Record video"))
-                assertNotNull(activity.findViewById<Button>(R.id.captureButton))
-                assertNotNull(activity.findViewById<Button>(R.id.uploadButton))
-                assertNotNull(activity.findViewById<Button>(R.id.voiceButton))
+                val shutter = activity.findViewById<View>(R.id.shutterButton)
+                assertNotNull(shutter)
+                assertTrue(
+                    shutter.contentDescription.toString().contains("Record video")
+                )
+                assertNotNull(activity.findViewById<View>(R.id.faceButton))
+                assertNotNull(activity.findViewById<View>(R.id.flipButton))
+                assertNotNull(activity.findViewById<View>(R.id.settingsButton))
+                assertNotNull(activity.findViewById<View>(R.id.swapToggleButton))
+                // First run: the add-a-face hint is showing.
+                assertEquals(
+                    View.VISIBLE,
+                    activity.findViewById<View>(R.id.faceHint).visibility
+                )
                 assertEquals(
                     View.GONE,
                     activity.findViewById<View>(R.id.recordingTimer).visibility
                 )
+                // Photo mode retargets the shutter to capture.
+                activity.findViewById<View>(R.id.modePhoto).performClick()
+                assertTrue(
+                    shutter.contentDescription.toString().contains("Capture")
+                )
+                // Settings sheet opens with the voice changer inside.
+                activity.findViewById<View>(R.id.settingsButton).performClick()
+                assertEquals(
+                    View.VISIBLE,
+                    activity.findViewById<View>(R.id.settingsOverlay).visibility
+                )
+                assertNotNull(activity.findViewById<View>(R.id.voiceSwitch))
+                assertNotNull(activity.findViewById<View>(R.id.recordVoiceButton))
             }
         }
     }
@@ -55,7 +75,7 @@ class MainActivityRobolectricTest {
             scenario.onActivity { activity ->
                 // No camera permission in the test environment: tapping
                 // record must be a graceful no-op, never a crash.
-                activity.findViewById<Button>(R.id.recordVideoButton).performClick()
+                activity.findViewById<View>(R.id.shutterButton).performClick()
                 assertEquals(
                     View.GONE,
                     activity.findViewById<View>(R.id.recordingTimer).visibility
