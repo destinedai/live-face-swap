@@ -6,6 +6,7 @@
     <string name="status_upload_photo">Upload a clear, front-facing photo to begin</string>
     <string name="status_recognising">Recognising the face in your photo…</string>
     <string name="status_face_locked">Face recognised ✓ — the swap is live</string>
+    <string name="status_photo_too_large">That photo is too large to read safely. Please choose a normal clear, front-facing photo.</string>
     <string name="status_no_face_photo">No face found in that photo. Please choose a clear, front-facing photo with good light and no filters.</string>
     <string name="status_no_face_camera">Face recognised ✓ — bring your face into the camera view</string>
     <string name="status_camera_permission">Camera permission is needed for the live swap. Tap “Enable camera” to allow it.</string>

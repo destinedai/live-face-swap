@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Legacy Auto Backup rules (API < 31). The uploaded face photo and its
+     landmarks must never leave the device (audit C-4). allowBackup is
+     false in the manifest; these rules are defence in depth. -->
+<full-backup-content>
+    <exclude domain="file" path="source_face.png" />
+    <exclude domain="file" path="source_face_landmarks.bin" />
+    <exclude domain="sharedpref" path="live_face_swap.xml" />
+</full-backup-content>

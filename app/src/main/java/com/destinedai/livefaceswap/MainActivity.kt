@@ -37,6 +37,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.core.content.FileProvider
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.Camera
@@ -50,7 +51,6 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -700,12 +700,22 @@ class MainActivity : ComponentActivity() {
                         Environment.DIRECTORY_MUSIC + "/LiveFaceSwap"
                     )
                 }
+                values.put(MediaStore.Audio.Media.IS_PENDING, 1)
                 val uri = contentResolver.insert(
                     MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values
                 ) ?: return false
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    clip.inputStream().use { it.copyTo(out) }
-                } ?: return false
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        clip.inputStream().use { it.copyTo(out) }
+                    } ?: throw IllegalStateException("No output stream")
+                } catch (t: Throwable) {
+                    // No ghost rows in the gallery on failure (audit H-9).
+                    contentResolver.delete(uri, null, null)
+                    throw t
+                }
+                values.clear()
+                values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
                 true
             } else {
                 val dir = getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: return false
@@ -805,7 +815,12 @@ class MainActivity : ComponentActivity() {
             val bitmap = decodePhoto(uri)
             val decodedMs = SystemClock.uptimeMillis() - pickedAtMs
             if (bitmap == null) {
-                runOnUiThread { setStatus(R.string.status_no_face_photo) }
+                val message = if (lastDecodeTooLarge) {
+                    R.string.status_photo_too_large
+                } else {
+                    R.string.status_no_face_photo
+                }
+                runOnUiThread { setStatus(message) }
                 return@execute
             }
             // Warm-up at app start means the model is already ready; this
@@ -841,42 +856,51 @@ class MainActivity : ComponentActivity() {
      * (plenty for a face texture, much faster and lighter on memory) and
      * applies its EXIF rotation so sideways phone photos work too.
      */
-    private fun decodePhoto(uri: Uri): Bitmap? {
-        return try {
-            // Read the photo bytes once; bounds, pixels and EXIF all come
-            // from memory instead of three provider stream opens.
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return null
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    @Volatile
+    private var lastDecodeTooLarge = false
 
-            var sampleSize = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / (sampleSize * 2) >=
-                MAX_PHOTO_DIMENSION
+    private fun decodePhoto(uri: Uri): Bitmap? {
+        lastDecodeTooLarge = false
+        return try {
+            // Memory-safe streamed decode (audit H-1): never load the whole
+            // file into memory. Pass 1 reads only the bounds; pass 2 decodes
+            // a sampled bitmap; EXIF is read from its own stream header.
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            } ?: return null
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            if (bounds.outWidth.toLong() * bounds.outHeight.toLong() >
+                MAX_SOURCE_PIXELS
             ) {
-                sampleSize *= 2
+                // Exceptionally large image: sampled decode would still be
+                // safe, but providers sometimes lie about bounds; refuse
+                // with guidance instead of risking an OOM crash.
+                lastDecodeTooLarge = true
+                return null
             }
             val options = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
+                inSampleSize = computeSampleSize(
+                    bounds.outWidth, bounds.outHeight, MAX_PHOTO_DIMENSION
+                )
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            var bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-                ?: return null
+            var bitmap = contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, options)
+            } ?: return null
 
-            // Honour EXIF orientation (photos from the gallery are often rotated).
-            val rotation = ByteArrayInputStream(bytes).use { stream ->
-                when (ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-                )) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                    else -> 0f
-                }
+            // Honour EXIF orientation, including mirrored selfies (flips),
+            // which the previous rotation-only handling got wrong.
+            val exif = contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream)
             }
-            if (rotation != 0f) {
-                val matrix = Matrix().apply { postRotate(rotation) }
+            val rotation = exif?.rotationDegrees ?: 0
+            val flipped = exif?.isFlipped ?: false
+            if (rotation != 0 || flipped) {
+                val matrix = Matrix().apply {
+                    postRotate(rotation.toFloat())
+                    if (flipped) postScale(-1f, 1f)
+                }
                 val rotated = Bitmap.createBitmap(
                     bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
                 )
@@ -889,6 +913,10 @@ class MainActivity : ComponentActivity() {
                 bitmap = copy
             }
             bitmap
+        } catch (oom: OutOfMemoryError) {
+            Log.e(TAG, "Photo decode out of memory", oom)
+            lastDecodeTooLarge = true
+            null
         } catch (t: Throwable) {
             Log.e(TAG, "Photo decode failed", t)
             null
@@ -977,12 +1005,22 @@ class MainActivity : ComponentActivity() {
                         Environment.DIRECTORY_PICTURES + "/LiveFaceSwap"
                     )
                 }
+                values.put(MediaStore.Images.Media.IS_PENDING, 1)
                 val uri = contentResolver.insert(
                     MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
                 ) ?: return null
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                } ?: return null
+                try {
+                    val written = contentResolver.openOutputStream(uri)?.use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    } ?: false
+                    if (!written) throw IllegalStateException("JPEG write failed")
+                } catch (t: Throwable) {
+                    contentResolver.delete(uri, null, null)
+                    throw t
+                }
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
                 uri
             } else {
                 // Android 8/9: save into the app's own pictures folder.
@@ -992,7 +1030,7 @@ class MainActivity : ComponentActivity() {
                 FileOutputStream(file).use { out ->
                     bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
                 }
-                Uri.fromFile(file)
+                fileProviderUri(file)
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Saving capture failed", t)
@@ -1180,9 +1218,14 @@ class MainActivity : ComponentActivity() {
                 val uri = contentResolver.insert(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values
                 ) ?: return null
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    file.inputStream().use { it.copyTo(out) }
-                } ?: return null
+                try {
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        file.inputStream().use { it.copyTo(out) }
+                    } ?: throw IllegalStateException("No output stream")
+                } catch (t: Throwable) {
+                    contentResolver.delete(uri, null, null)
+                    throw t
+                }
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 contentResolver.update(uri, values, null, null)
@@ -1191,7 +1234,7 @@ class MainActivity : ComponentActivity() {
                 val dir = getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: return null
                 val target = File(dir, name)
                 file.copyTo(target, overwrite = true)
-                Uri.fromFile(target)
+                fileProviderUri(target)
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Saving video failed", t)
@@ -1211,6 +1254,11 @@ class MainActivity : ComponentActivity() {
             try { retriever.release() } catch (_: Throwable) {}
         }
     }
+
+    /** content:// URI for app-storage files (Android 8/9 share fix, H-8). */
+    private fun fileProviderUri(file: File): Uri = FileProvider.getUriForFile(
+        this, "$packageName.fileprovider", file
+    )
 
     private fun shareLastCapture() {
         val uri = lastCaptureUri ?: return
@@ -1329,6 +1377,25 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val TAG = "MainActivity"
         private const val MAX_PHOTO_DIMENSION = 1024
+        // ~64 megapixels: far above any real phone photo, far below OOM.
+        private const val MAX_SOURCE_PIXELS = 64_000_000L
+
+        /**
+         * Largest power-of-two sample size keeping the decoded long edge
+         * at or above [maxDimension] before the final texture use; pure
+         * function, unit-tested with huge dimensions (audit H-1).
+         */
+        internal fun computeSampleSize(
+            width: Int,
+            height: Int,
+            maxDimension: Int
+        ): Int {
+            var sampleSize = 1
+            while (maxOf(width, height) / (sampleSize * 2) >= maxDimension) {
+                sampleSize *= 2
+            }
+            return sampleSize
+        }
         private const val MIN_FREE_BYTES_FOR_RECORDING = 150L * 1024 * 1024
         private const val PREFS = "live_face_swap"
         private const val PREF_VOICE_PRESET = "voice_preset"

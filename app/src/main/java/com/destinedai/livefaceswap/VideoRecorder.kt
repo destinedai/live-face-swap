@@ -53,6 +53,33 @@ import kotlin.concurrent.thread
  *    the gallery (Movies/LiveFaceSwap) once finalised, so a failure or
  *    backgrounding can never leave a corrupt file in her gallery.
  */
+/**
+ * Monotonic audio presentation-timestamp clock for one recording session.
+ *
+ * Extracted for regression testing (audit C-2): the previous inline field
+ * was never reset between recordings, so the second and later videos in a
+ * session had audio timestamps offset by the previous recording's length.
+ * [reset] must be called at every recording start; [nextPtsUs] then
+ * restarts near zero while staying strictly monotonic within the session.
+ */
+internal class AudioPtsClock {
+    private var lastPtsUs = -1L
+
+    fun reset() {
+        lastPtsUs = -1L
+    }
+
+    fun nextPtsUs(arrivalNs: Long, startTimeNs: Long, compensationUs: Long): Long {
+        var ptsUs = (arrivalNs - startTimeNs) / 1000L - compensationUs
+        if (ptsUs < 0) ptsUs = 0
+        if (ptsUs <= lastPtsUs) ptsUs = lastPtsUs + 1000L
+        lastPtsUs = ptsUs
+        return ptsUs
+    }
+
+    fun eosPtsUs(): Long = maxOf(0L, lastPtsUs + 1000L)
+}
+
 class VideoRecorder(
     private val context: Context,
     private val meshProvider: () -> MeshSnapshot?
@@ -153,6 +180,8 @@ class VideoRecorder(
         this.withAudio = withAudio
         stopRequested = false
         audioQueue.clear()
+        // Audit C-2: audio PTS must restart for every recording session.
+        audioPtsClock.reset()
         startTimeNs = System.nanoTime()
         recorderThread = thread(name = "video-recorder", priority = Thread.MAX_PRIORITY - 2) {
             runRecording(onStarted, onFinished, onError)
@@ -326,7 +355,7 @@ class VideoRecorder(
         return null
     }
 
-    private var lastAudioPtsUs = -1L
+    private val audioPtsClock = AudioPtsClock()
 
     private fun feedAudioEncoder(codec: MediaCodec) {
         while (true) {
@@ -338,11 +367,10 @@ class VideoRecorder(
             buffer.clear()
             val toWrite = minOf(chunk.pcm.size, buffer.remaining())
             buffer.put(chunk.pcm, 0, toWrite)
-            // Arrival time minus DSP + chunk latency, monotonic.
-            var ptsUs = (chunk.arrivalNs - startTimeNs) / 1000L - AUDIO_LATENCY_COMPENSATION_US
-            if (ptsUs < 0) ptsUs = 0
-            if (ptsUs <= lastAudioPtsUs) ptsUs = lastAudioPtsUs + 1000L
-            lastAudioPtsUs = ptsUs
+            // Arrival time minus DSP + chunk latency, monotonic per session.
+            val ptsUs = audioPtsClock.nextPtsUs(
+                chunk.arrivalNs, startTimeNs, AUDIO_LATENCY_COMPENSATION_US
+            )
             codec.queueInputBuffer(inputIndex, 0, toWrite, ptsUs, 0)
         }
     }
@@ -350,7 +378,7 @@ class VideoRecorder(
     private fun queueAudioEos(codec: MediaCodec) {
         val inputIndex = codec.dequeueInputBuffer(10_000)
         if (inputIndex >= 0) {
-            val ptsUs = maxOf(0L, lastAudioPtsUs + 1000L)
+            val ptsUs = audioPtsClock.eosPtsUs()
             codec.queueInputBuffer(
                 inputIndex, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM
             )
