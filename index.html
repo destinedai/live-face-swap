@@ -325,7 +325,8 @@ function paint(){
     // the drawImage crop above).
     found = raw ? raw.map(p => ({
       x: (p.x - (0.5 - 0.5 / zoomRatio)) * zoomRatio,
-      y: (p.y - (0.5 - 0.5 / zoomRatio)) * zoomRatio
+      y: (p.y - (0.5 - 0.5 / zoomRatio)) * zoomRatio,
+      z: p.z || 0
     })) : null;
   } catch(e) { found = null; }
   if (!found) {
@@ -335,7 +336,7 @@ function paint(){
   } else {
     presenceAlpha = 1; // frontal alpha exactly 1, no sawtooth (v1.4.6)
     if (!smoothed) {
-      smoothed = found.map(p=>({x:p.x,y:p.y}));
+      smoothed = found.map(p=>({x:p.x,y:p.y,z:p.z||0}));
       resetEuro(found);
       occlusion = {alpha:1, suspect:0, clean:0, lastArea:-1, baseArea:-1, lastC:null};
       poseAlpha = 1; // re-derived below from first yaw before drawing
@@ -367,12 +368,12 @@ function paint(){
           smoothed[i].x=nx; smoothed[i].y=ny;
         }
         // Motion prediction to display time (ghost-double fix).
-        const horizon=Math.min(60,dtMs*0.9)/1000;
+        const horizon=Math.min(30,dtMs*0.75)/1000; // v1.4.7 <=30ms
         for (let i=0;i<found.length;i++){
           const fx=EXPRESSION.has(i)?euroExprX[i]:euroX[i];
           const fy=EXPRESSION.has(i)?euroExprY[i]:euroY[i];
-          const dx=Math.max(-0.035,Math.min(0.035,fx.dxHat*horizon));
-          const dy=Math.max(-0.035,Math.min(0.035,fy.dxHat*horizon));
+          const dx=Math.max(-0.018,Math.min(0.018,fx.dxHat*horizon));
+          const dy=Math.max(-0.018,Math.min(0.018,fy.dxHat*horizon));
           if(Math.abs(dx)>0.0008)smoothed[i].x+=dx;
           if(Math.abs(dy)>0.0008)smoothed[i].y+=dy;
         }
@@ -380,8 +381,28 @@ function paint(){
     }
   }
   // Display-space target (mirrored for front camera to match baked preview).
-  const target = smoothed.map(p=>({x: mirror ? 1-p.x : p.x, y:p.y}));
+  const target = smoothed.map(p=>({x: mirror ? 1-p.x : p.x, y:p.y, z:p.z||0}));
 
+  // v1.4.7 pose-aware warp: far-side profile compression + depth
+  // parallax from landmark z, locked to the skull on turns.
+  {
+    const span0 = target[454].x - target[234].x;
+    const noseR = Math.abs(span0) > 1e-4 ? (target[1].x - target[234].x) / span0 : 0.5;
+    const yawSigned = Math.max(-1, Math.min(1, (noseR - 0.5) * 2));
+    const turn = Math.abs(yawSigned);
+    if (turn > 0.08) {
+      const cxT = (target[234].x + target[454].x) / 2;
+      const rxT = Math.max(0.01, Math.abs(span0) / 2);
+      const zNose = (smoothed[1] && smoothed[1].z) || 0;
+      for (let i = 0; i < target.length; i++) {
+        const relX = (target[i].x - cxT) / rxT;
+        const farW = Math.max(0, Math.min(1, -relX * Math.sign(yawSigned)));
+        target[i].x -= relX * farW * turn * 0.16 * rxT;
+        const depth = Math.max(-1, Math.min(1, ((smoothed[i].z || 0) - zNose) * 8 - 0.5));
+        target[i].x += yawSigned * (-depth) * 0.045 * rxT * (1 - Math.abs(relX) * 0.5);
+      }
+    }
+  }
   const span = target[454].x - target[234].x;
   const yaw = Math.abs(span) > 1e-4
     ? Math.min(1, Math.abs(((target[1].x - target[234].x) / span - 0.5) * 2)) : 0;
@@ -400,6 +421,9 @@ function paint(){
     const avg = averageColour(out, bx+bw*0.28, by+bh*0.28, bw*0.44, bh*0.44);
     camAvg = camAvg ? { r:camAvg.r+(avg.r-camAvg.r)*0.15, g:camAvg.g+(avg.g-camAvg.g)*0.15, b:camAvg.b+(avg.b-camAvg.b)*0.15 } : avg;
     const st = colourStats(out, bx+bw*0.30, by+bh*0.30, bw*0.40, bh*0.40);
+    const lumOf = (c)=>0.299*c.r+0.587*c.g+0.114*c.b;
+    st.leftLum = lumOf(averageColour(out, bx+bw*0.18, by+bh*0.25, bw*0.30, bh*0.5));
+    st.rightLum = lumOf(averageColour(out, bx+bw*0.52, by+bh*0.25, bw*0.30, bh*0.5));
     camStats = camStats ? Object.fromEntries(Object.keys(st).map(k=>[k,camStats[k]+(st[k]-camStats[k])*0.12])) : st;
   }
 
@@ -482,29 +506,51 @@ function paint(){
   maskCtx.setTransform(1,0,0,1,0,0);
   maskCtx.clearRect(0,0,w,h);
   maskCtx.fillStyle = "#fff";
-  const drawOval = (inset)=>{
+  // v1.4.7 asymmetric border from the UNDISPLACED oval: forehead
+  // extension <=0.02 normalised (was uniform 1.05x + blur = forehead
+  // smear / floating overlay), cheeks wider, chin tight.
+  const drawOval = (scaleExt)=>{
     maskCtx.beginPath();
     ovalPts.forEach((p,n)=>{
-      const x=cxO+(p.x-cxO)*inset, y=cyO+(p.y-cyO)*inset;
+      let dx=p.x-cxO, dy=p.y-cyO;
+      const len=Math.max(1,Math.hypot(dx,dy)); dx/=len; dy/=len;
+      const extNorm = dy<0 ? 0.020+dy*0.007 : 0.020-dy*0.009;
+      const extPx = Math.min(0.020, extNorm*(1-yaw*0.25)) * h * scaleExt;
+      const x=p.x+dx*extPx, y=p.y+dy*extPx;
       n?maskCtx.lineTo(x,y):maskCtx.moveTo(x,y);
     });
     maskCtx.closePath(); maskCtx.fill();
   };
   if (FILTER_OK) {
-    maskCtx.filter = `blur(${Math.round(blurPx)}px)`;
-    drawOval(1.05); // feather OUTSIDE oval, full opaque coverage (v1.4.6)
+    maskCtx.filter = `blur(${Math.round(Math.min(blurPx, h*0.012))}px)`;
+    drawOval(0.55); // feather outside oval, capped extension (v1.4.7)
     maskCtx.filter = "none";
   } else {
     for (let layer=5; layer>=1; layer--) {
       maskCtx.globalAlpha = 0.22;
-      drawOval(0.90 + layer*0.018);
+      drawOval(layer/5);
     }
     maskCtx.globalAlpha = 1;
-    drawOval(1.02);
+    drawOval(0.35);
   }
   warpCtx.globalCompositeOperation = "destination-in";
   warpCtx.setTransform(1,0,0,1,0,0);
   warpCtx.drawImage(mask,0,0);
+  // v1.4.7 directional lighting: left/right luminance gradient transfer.
+  if (camStats && camStats.leftLum !== undefined) {
+    const mean = Math.max(1,(camStats.leftLum+camStats.rightLum)/2);
+    const grad = Math.max(-0.18, Math.min(0.18,
+      (camStats.rightLum-camStats.leftLum)/mean*0.55));
+    if (Math.abs(grad) > 0.02) {
+      const g = warpCtx.createLinearGradient(cxO-faceW/2,0,cxO+faceW/2,0);
+      const a = Math.abs(grad)*0.55;
+      g.addColorStop(0, grad>0?`rgba(0,0,0,${a})`:`rgba(255,244,230,${a})`);
+      g.addColorStop(1, grad>0?`rgba(255,244,230,${a})`:`rgba(0,0,0,${a})`);
+      warpCtx.globalCompositeOperation = "source-atop";
+      warpCtx.fillStyle = g;
+      warpCtx.fillRect(cxO-faceW/2, cyO-faceH, faceW, faceH*2);
+    }
+  }
   warpCtx.globalCompositeOperation = "source-over";
   // Hair layer: anchored to forehead/temples, spring sway, under the mesh
   // composite so the face covers the hairline join. Alive, not static.

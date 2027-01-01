@@ -95,7 +95,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
     private val snapshotLock = Any()
     private val snapshotVertices = FloatArray(TOTAL_VERTICES * 2)
     private val snapshotAlphas = FloatArray(TOTAL_VERTICES)
-    private val snapshotIndices = ShortArray(FaceMesh.TRIANGLES.size + FaceMesh.FACE_OVAL.size * 6)
+    private val snapshotIndices = ShortArray(FaceMesh.TRIANGLES.size + FaceMesh.FACE_OVAL.size * 12)
     private var snapshotIndexCount = 0
     private var snapshotValid = false
     private var snapshotTimeMs = 0L
@@ -107,7 +107,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
 
     // Triangles that survive per-frame culling (mouth hole + flipped faces),
     // rebuilt each frame into this pre-allocated buffer.
-    private val activeIndices = ShortArray(FaceMesh.TRIANGLES.size + FaceMesh.FACE_OVAL.size * 6)
+    private val activeIndices = ShortArray(FaceMesh.TRIANGLES.size + FaceMesh.FACE_OVAL.size * 12)
     private var activeIndexCount = 0
 
     // Signed area of each triangle in the source photo, used to detect
@@ -190,6 +190,28 @@ class FaceSwapOverlayView @JvmOverloads constructor(
     private var liveStats: ColourStats? = null
     private val colourTransferSmoothed = FloatArray(6) { if (it % 2 == 0) 1f else 0f }
 
+    // v1.4.7 master repair state.
+    private class AngleSource(
+        val bitmap: Bitmap,
+        val tex: FloatArray,
+        val shader: BitmapShader
+    )
+    private val angleSources = mutableMapOf<SourceAngle, AngleSource>()
+    private var headPose = HeadPose(0f, 0f, 0f)
+    private var liveZ: FloatArray? = null
+    private var inferenceMsEma = 0f
+    private val distortion = FloatArray(FaceMesh.VERTEX_COUNT)
+    private var lightGradient = 0f
+    private var grainValue = 0f
+    private var mouthSampleR = 0f
+    private var mouthSampleG = 0f
+    private var mouthSampleB = 0f
+    private var liveStdBaseline = -1f
+    private var colourOcclusionHoldUntilMs = 0L
+    private val baseAlphas = FloatArray(TOTAL_VERTICES)
+    private val baseShades = FloatArray(TOTAL_VERTICES) { 1f }
+    private val snapshotShades = FloatArray(TOTAL_VERTICES) { 1f }
+
     // Source hair layer (matted bitmap + normalised anchor rect in photo).
     private var hairBitmap: Bitmap? = null
     private var hairAnchor: FloatArray? = null
@@ -235,6 +257,12 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             }
             fallbackPending = false
             fallbackRect = null
+            // New front photo = new identity: stale angle photos cleared.
+            angleSources.clear()
+            angleSources[SourceAngle.FRONT] = AngleSource(
+                bitmap, texCoords.copyOf(),
+                BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            )
             recomputeSourceAreas()
             paint.shader = BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
             updateColourFilter()
@@ -258,6 +286,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             sourceBitmap = bitmap
             sourceAverageColor = averageColor
             fallbackRect = fallbackFaceRect(bitmap.width, bitmap.height)
+            angleSources.clear()
             fallbackPending = true
             fallbackTemplateFrames = 0
             fallbackTemplateSum.fill(0f)
@@ -328,6 +357,17 @@ class FaceSwapOverlayView @JvmOverloads constructor(
      * dimensions of the upright analysis frame the landmarks came from.
      */
     override fun updateTarget(landmarks: FloatArray?, frameWidth: Int, frameHeight: Int) {
+        updateTargetWithPose(landmarks, null, null, frameWidth, frameHeight, inferenceMsEma)
+    }
+
+    override fun updateTargetWithPose(
+        landmarks: FloatArray?,
+        zDepths: FloatArray?,
+        transformMatrix: FloatArray?,
+        frameWidth: Int,
+        frameHeight: Int,
+        inferenceMs: Float
+    ) {
         synchronized(stateLock) {
             val now = SystemClock.uptimeMillis()
             if (landmarks == null || frameWidth <= 0 || frameHeight <= 0) {
@@ -345,6 +385,12 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             }
             imageWidth = frameWidth
             imageHeight = frameHeight
+            if (inferenceMs > 0f) inferenceMsEma = inferenceMs
+            liveZ = zDepths?.copyOf()
+            headPose = fusePose(
+                poseFromLandmarks(landmarks, zDepths),
+                poseMagnitudesFromMatrix(transformMatrix)
+            )
             val reacquired = presence.onFaceSeen(now)
 
             val count = min(FaceMesh.VERTEX_COUNT, landmarks.size / 2)
@@ -390,7 +436,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     j += 8
                 }
                 jitter /= max(1, jitterSamples)
-                val occluded = occlusion.onFrame(landmarks, jitter, dtMs)
+                val occluded = occlusion.onFrame(landmarks, jitter, dtMs) ||
+                    now < colourOcclusionHoldUntilMs
+                for (vi in 0 until count) {
+                    distortion[vi] = hypot(
+                        landmarks[vi * 2] - smoothed[vi * 2],
+                        landmarks[vi * 2 + 1] - smoothed[vi * 2 + 1]
+                    )
+                }
                 if (!occluded) {
                     // One Euro stabilization: still face = locked solid (no
                     // shaking), fast head shake = follows immediately (no
@@ -398,7 +451,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     stabilizer.stabilize(landmarks, smoothed, count, dtMs, isExpressionLandmark)
                     // Predict to display time: cancels inference+filter lag
                     // (ghost double face at close range, v1.4.5 video).
-                    stabilizer.predict(smoothed, count, (dtMs * 9 / 10).coerceIn(0L, 60L))
+                    stabilizer.predict(smoothed, count, predictionHorizonMs(dtMs, inferenceMsEma))
                     updatePoseEstimate()
                 }
                 // Occluded (hand over face): hold last good pose and fade via
@@ -476,6 +529,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 prev.stdG + (stats.stdG - prev.stdG) * 0.12f,
                 prev.stdB + (stats.stdB - prev.stdB) * 0.12f
             )
+            val stdNow = (stats.stdR + stats.stdG + stats.stdB) / 3f
+            if (liveStdBaseline > 0f && occlusionColourSuspect(stdNow, liveStdBaseline)) {
+                colourOcclusionHoldUntilMs = SystemClock.uptimeMillis() + 350L
+            } else if (liveStdBaseline <= 0f) {
+                liveStdBaseline = stdNow
+            } else {
+                liveStdBaseline += (stdNow - liveStdBaseline) * 0.05f
+            }
             updateColourFilter()
         }
     }
@@ -498,16 +559,64 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         }
     }
 
+    override fun addAngleSource(
+        bitmap: Bitmap, landmarks: FloatArray, averageColor: Int, yawDeg: Float
+    ) {
+        synchronized(stateLock) {
+            val angle = classifySourceYaw(yawDeg)
+            if (angle == SourceAngle.FRONT) {
+                // A frontal angle photo is just a new front photo.
+                setSource(bitmap, landmarks, averageColor)
+                return
+            }
+            val tex = FloatArray(FaceMesh.VERTEX_COUNT * 2)
+            val count = min(FaceMesh.VERTEX_COUNT, landmarks.size / 2)
+            for (i in 0 until count) {
+                tex[i * 2] = landmarks[i * 2] * bitmap.width
+                tex[i * 2 + 1] = landmarks[i * 2 + 1] * bitmap.height
+            }
+            angleSources[angle] = AngleSource(
+                bitmap, tex,
+                BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            )
+            postInvalidate()
+        }
+    }
+
+    override fun setMouthInteriorColor(r: Float, g: Float, b: Float) {
+        synchronized(stateLock) {
+            mouthSampleR = r; mouthSampleG = g; mouthSampleB = b
+        }
+    }
+
+    override fun updateDirectionalLight(leftLum: Float, rightLum: Float, noiseStd: Float) {
+        synchronized(stateLock) {
+            val target = directionalGradient(leftLum, rightLum)
+            lightGradient += (target - lightGradient) * 0.20f
+            val g = grainAmount(noiseStd)
+            grainValue += (g - grainValue) * 0.20f
+        }
+    }
+
     private fun updateColourFilter() {
         val src = sourceStats
         val live = liveStats
         if (src != null && live != null) {
             // Automatic skin-colour match: Reinhard mean/std transfer,
             // temporally smoothed so tone glides, never flickers.
-            val target = colourTransfer(src, live)
+            val raw = colourTransfer(src, live)
+            // Highlight roll-off per channel (forehead washout guard).
+            val rr = highlightRolloff(raw[0], raw[1], src.meanR, src.stdR)
+            val gg = highlightRolloff(raw[2], raw[3], src.meanG, src.stdG)
+            val bb = highlightRolloff(raw[4], raw[5], src.meanB, src.stdB)
+            val target = floatArrayOf(rr[0], rr[1], gg[0], gg[1], bb[0], bb[1])
             for (i in colourTransferSmoothed.indices) {
-                colourTransferSmoothed[i] +=
+                val glide = colourTransferSmoothed[i] +
                     (target[i] - colourTransferSmoothed[i]) * 0.18f
+                colourTransferSmoothed[i] = colourStepClamp(
+                    colourTransferSmoothed[i], glide,
+                    if (i % 2 == 0) 0.012f else 2.2f
+                )
             }
             val t = colourTransferSmoothed
             colourScaleR = t[0]; colourScaleG = t[2]; colourScaleB = t[4]
@@ -627,35 +736,87 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             // Full opaque coverage to/past the oval; feather in a synthetic
             // border ring OUTSIDE the face (v1.4.6). Elliptical feather +
             // transparent oval (v1.4.5) cut diagonal cheek/jaw coverage.
+            // v1.4.7: asymmetric coverage (forehead/chin barely move),
+            // pose-aware skull warp, directional shade, per-vertex
+            // occlusion/lip/side alpha. Interior anchors undisplaced.
+            val opennessNow = mouthOpenness(smoothed, imageWidth, imageHeight)
+            val lipAlpha = lipFeatherAlpha(opennessNow)
+            val zArr = liveZ
+            val zNose = zArr?.getOrNull(1) ?: 0f
+            val zEar = if (zArr != null && zArr.size > 454) {
+                (zArr[234] + zArr[454]) / 2f
+            } else 0f
             for (i in 0 until FaceMesh.VERTEX_COUNT) {
                 val rawX = smoothed[i * 2] * imageWidth * scale + offsetX
                 val rawY = smoothed[i * 2 + 1] * imageHeight * scale + offsetY
                 val ex0 = (rawX - centroidX) / ovalRx
                 val ey0 = (rawY - centroidY) / ovalRy
                 val ratio0 = hypot(ex0, ey0)
-                val disp = coverageDisplacement(ratio0, yawAmount)
-                val x = centroidX + (rawX - centroidX) * disp
-                val y = centroidY + (rawY - centroidY) * disp
-                vertices[i * 2] = x
-                vertices[i * 2 + 1] = y
+                val dirY = if (ratio0 > 1e-4f) ey0 / ratio0 else 0f
+                val disp = coverageDisplacementV147(ratio0, dirY, yawAmount)
+                val depth = if (zArr != null && i < zArr.size) {
+                    normalisedDepth(zArr[i], zNose, zEar)
+                } else 0f
+                val warp = poseWarpOffset(ex0, ey0, depth, headPose)
+                vertices[i * 2] = centroidX + (rawX - centroidX) * disp + warp[0] * ovalRx
+                vertices[i * 2 + 1] = centroidY + (rawY - centroidY) * disp + warp[1] * ovalRy
                 drawTexCoords[i * 2] = texCoords[i * 2]
                 drawTexCoords[i * 2 + 1] = texCoords[i * 2 + 1]
-                val alpha = (combinedSwapAlpha(
-                    1f, poseAlpha, presenceAlpha, occlusion.occlusionAlpha
-                ) * 255f).toInt().coerceIn(0, 255)
-                vertexColors[i] = Color.argb(alpha, 255, 255, 255)
+                var alphaF = combinedSwapAlpha(1f, poseAlpha, presenceAlpha, 1f) *
+                    occlusionVertexAlpha(distortion[i], occlusion.occlusionAlpha) *
+                    sideSuppressionAlpha(ex0, headPose)
+                if (i in INNER_LIP_LANDMARKS) alphaF *= lipAlpha
+                baseAlphas[i] = alphaF.coerceIn(0f, 1f)
+                baseShades[i] = vertexShade(ex0, lightGradient)
+                val shade = (255f * baseShades[i]).toInt().coerceIn(0, 255)
+                vertexColors[i] = Color.argb(
+                    (baseAlphas[i] * 255f).toInt().coerceIn(0, 255), shade, shade, shade
+                )
             }
-            // Border ring: oval duplicated further out, alpha 0, same UV
-            // (edge skin stretched + colour-matched = seamless join).
-            val border = borderExpansion(yawAmount)
+            // Border rings from the UNDISPLACED oval (v1.4.6 duplicated the
+            // displaced oval and scaled again: 1.224x, forehead smear
+            // 0.054 normalised = floating overlay). Asymmetric extension,
+            // total top <=0.02 normalised, live-skin tinted feather.
+            val live = liveStats
+            val tint = if (live != null) {
+                edgeRingTint(live.meanR, live.meanG, live.meanB, 0.8f)
+            } else floatArrayOf(255f, 255f, 255f)
+            val normToPx = imageHeight * scale
             for (k in FaceMesh.FACE_OVAL.indices) {
                 val src = FaceMesh.FACE_OVAL[k]
-                val bi = FaceMesh.VERTEX_COUNT + k
-                vertices[bi * 2] = centroidX + (vertices[src * 2] - centroidX) * border
-                vertices[bi * 2 + 1] = centroidY + (vertices[src * 2 + 1] - centroidY) * border
-                drawTexCoords[bi * 2] = texCoords[src * 2]
-                drawTexCoords[bi * 2 + 1] = texCoords[src * 2 + 1]
-                vertexColors[bi] = Color.argb(0, 255, 255, 255)
+                val ox = smoothed[src * 2] * imageWidth * scale + offsetX
+                val oy = smoothed[src * 2 + 1] * imageHeight * scale + offsetY
+                var dx = ox - centroidX
+                var dy = oy - centroidY
+                val len = max(1f, hypot(dx, dy))
+                dx /= len; dy /= len
+                val extPx = borderExtensionNorm(dy, yawAmount) * normToPx
+                val mid = FaceMesh.VERTEX_COUNT + k
+                val outer = FaceMesh.VERTEX_COUNT + 36 + k
+                vertices[mid * 2] = ox + dx * extPx * 0.45f
+                vertices[mid * 2 + 1] = oy + dy * extPx * 0.45f
+                vertices[outer * 2] = ox + dx * extPx
+                vertices[outer * 2 + 1] = oy + dy * extPx
+                drawTexCoords[mid * 2] = texCoords[src * 2]
+                drawTexCoords[mid * 2 + 1] = texCoords[src * 2 + 1]
+                drawTexCoords[outer * 2] = texCoords[src * 2]
+                drawTexCoords[outer * 2 + 1] = texCoords[src * 2 + 1]
+                baseAlphas[mid] = baseAlphas[src] * 0.45f
+                baseAlphas[outer] = 0f
+                baseShades[mid] = baseShades[src]
+                baseShades[outer] = baseShades[src]
+                vertexColors[mid] = Color.argb(
+                    (baseAlphas[mid] * 255f).toInt().coerceIn(0, 255),
+                    tint[0].toInt().coerceIn(0, 255),
+                    tint[1].toInt().coerceIn(0, 255),
+                    tint[2].toInt().coerceIn(0, 255)
+                )
+                vertexColors[outer] = Color.argb(
+                    0,
+                    tint[0].toInt().coerceIn(0, 255),
+                    tint[1].toInt().coerceIn(0, 255),
+                    tint[2].toInt().coerceIn(0, 255)
+                )
             }
 
             // Cull the mouth interior (real mouth shows through) and any
@@ -698,17 +859,25 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 activeIndices[activeIndexCount++] = FaceMesh.TRIANGLES[t * 3 + 1].toShort()
                 activeIndices[activeIndexCount++] = FaceMesh.TRIANGLES[t * 3 + 2].toShort()
             }
-            // Border feather strip (oval -> transparent ring).
+            // Border feather strips (oval -> tinted mid ring -> outer).
             for (k in FaceMesh.FACE_OVAL.indices) {
                 val next = (k + 1) % FaceMesh.FACE_OVAL.size
                 val o0 = FaceMesh.FACE_OVAL[k]
                 val o1 = FaceMesh.FACE_OVAL[next]
-                val b0 = FaceMesh.VERTEX_COUNT + k
-                val b1 = FaceMesh.VERTEX_COUNT + next
+                val m0 = FaceMesh.VERTEX_COUNT + k
+                val m1 = FaceMesh.VERTEX_COUNT + next
+                val b0 = FaceMesh.VERTEX_COUNT + 36 + k
+                val b1 = FaceMesh.VERTEX_COUNT + 36 + next
                 activeIndices[activeIndexCount++] = o0.toShort()
                 activeIndices[activeIndexCount++] = o1.toShort()
-                activeIndices[activeIndexCount++] = b0.toShort()
+                activeIndices[activeIndexCount++] = m0.toShort()
                 activeIndices[activeIndexCount++] = o1.toShort()
+                activeIndices[activeIndexCount++] = m1.toShort()
+                activeIndices[activeIndexCount++] = m0.toShort()
+                activeIndices[activeIndexCount++] = m0.toShort()
+                activeIndices[activeIndexCount++] = m1.toShort()
+                activeIndices[activeIndexCount++] = b0.toShort()
+                activeIndices[activeIndexCount++] = m1.toShort()
                 activeIndices[activeIndexCount++] = b1.toShort()
                 activeIndices[activeIndexCount++] = b0.toShort()
             }
@@ -725,7 +894,8 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 for (i in 0 until TOTAL_VERTICES) {
                     snapshotVertices[i * 2] = (vertices[i * 2] - offsetX) * invW
                     snapshotVertices[i * 2 + 1] = (vertices[i * 2 + 1] - offsetY) * invH
-                    snapshotAlphas[i] = Color.alpha(vertexColors[i]) / 255f
+                    snapshotAlphas[i] = baseAlphas[i]
+                    snapshotShades[i] = baseShades[i]
                 }
                 System.arraycopy(activeIndices, 0, snapshotIndices, 0, activeIndexCount)
                 snapshotIndexCount = activeIndexCount
@@ -750,23 +920,83 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             // one 898-triangle call. Some GPU tile rasterizers clip/corrupt
             // a single large indexed vertex draw (phone proof: hard
             // half-face seam); chunking keeps every region rasterized.
+            // Multi-angle: cross-blend nearest source photos by live yaw
+            // (single photo = one pass, weight 1). Chunked draws keep
+            // every region rasterized (half-face GPU tile fix retained).
+            val weights = if (angleSources.isEmpty()) {
+                mapOf(SourceAngle.FRONT to 1f)
+            } else {
+                sourceWeights(headPose.yawDeg, angleSources.keys)
+            }
             val chunkIndices = (activeIndexCount / DRAW_CHUNKS).let {
                 max(3, it - it % 3)
             }
-            var indexOffset = 0
-            while (indexOffset < activeIndexCount) {
-                val count = min(chunkIndices, activeIndexCount - indexOffset)
-                canvas.drawVertices(
-                    Canvas.VertexMode.TRIANGLES,
-                    TOTAL_VERTICES,
-                    vertices, 0,
-                    drawTexCoords, 0,
-                    vertexColors, 0,
-                    activeIndices, indexOffset,
-                    count,
-                    paint
-                )
-                indexOffset += count
+            for ((angle, weight) in weights.entries.sortedBy { it.value }) {
+                if (weight < 0.02f) continue
+                val src = angleSources[angle]
+                if (src != null) {
+                    paint.shader = src.shader
+                    System.arraycopy(src.tex, 0, drawTexCoords, 0, src.tex.size)
+                    for (k in FaceMesh.FACE_OVAL.indices) {
+                        val o = FaceMesh.FACE_OVAL[k]
+                        val mid = FaceMesh.VERTEX_COUNT + k
+                        val outer = FaceMesh.VERTEX_COUNT + 36 + k
+                        drawTexCoords[mid * 2] = src.tex[o * 2]
+                        drawTexCoords[mid * 2 + 1] = src.tex[o * 2 + 1]
+                        drawTexCoords[outer * 2] = src.tex[o * 2]
+                        drawTexCoords[outer * 2 + 1] = src.tex[o * 2 + 1]
+                    }
+                }
+                if (weight < 0.999f) {
+                    for (i in 0 until TOTAL_VERTICES) {
+                        val c = vertexColors[i]
+                        vertexColors[i] = Color.argb(
+                            (baseAlphas[i] * weight * 255f).toInt().coerceIn(0, 255),
+                            Color.red(c), Color.green(c), Color.blue(c)
+                        )
+                    }
+                }
+                var indexOffset = 0
+                while (indexOffset < activeIndexCount) {
+                    val count = min(chunkIndices, activeIndexCount - indexOffset)
+                    canvas.drawVertices(
+                        Canvas.VertexMode.TRIANGLES,
+                        TOTAL_VERTICES,
+                        vertices, 0,
+                        drawTexCoords, 0,
+                        vertexColors, 0,
+                        activeIndices, indexOffset,
+                        count,
+                        paint
+                    )
+                    indexOffset += count
+                }
+                // Restore full-alpha colours for the next pass/snapshot.
+                if (weight < 0.999f) {
+                    for (i in 0 until TOTAL_VERTICES) {
+                        val c = vertexColors[i]
+                        vertexColors[i] = Color.argb(
+                            (baseAlphas[i] * 255f).toInt().coerceIn(0, 255),
+                            Color.red(c), Color.green(c), Color.blue(c)
+                        )
+                    }
+                }
+            }
+            // Dominant source texcoords for the recording snapshot.
+            val dominant = dominantSource(headPose.yawDeg, angleSources.keys)
+            val domSrc = dominant?.let { angleSources[it] }
+            if (domSrc != null) {
+                paint.shader = domSrc.shader
+                System.arraycopy(domSrc.tex, 0, drawTexCoords, 0, domSrc.tex.size)
+                for (k in FaceMesh.FACE_OVAL.indices) {
+                    val o = FaceMesh.FACE_OVAL[k]
+                    val mid = FaceMesh.VERTEX_COUNT + k
+                    val outer = FaceMesh.VERTEX_COUNT + 36 + k
+                    drawTexCoords[mid * 2] = domSrc.tex[o * 2]
+                    drawTexCoords[mid * 2 + 1] = domSrc.tex[o * 2 + 1]
+                    drawTexCoords[outer * 2] = domSrc.tex[o * 2]
+                    drawTexCoords[outer * 2 + 1] = domSrc.tex[o * 2 + 1]
+                }
             }
         }
     }
@@ -783,7 +1013,11 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             if (first) { mouthPath.moveTo(x, y); first = false } else mouthPath.lineTo(x, y)
         }
         mouthPath.close()
-        mouthPaint.color = Color.argb((235f * alpha).toInt().coerceIn(0, 255), 74, 34, 30)
+        val mc = mouthFillColour(mouthSampleR, mouthSampleG, mouthSampleB)
+        mouthPaint.color = Color.argb(
+            (235f * alpha).toInt().coerceIn(0, 255),
+            mc[0].toInt(), mc[1].toInt(), mc[2].toInt()
+        )
         canvas.drawPath(mouthPath, mouthPaint)
     }
 
@@ -871,7 +1105,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
      */
     fun meshSnapshot(): MeshSnapshot? {
         synchronized(stateLock) {
-            val bitmap = sourceBitmap ?: return null
+            val dominant = dominantSource(headPose.yawDeg, angleSources.keys)
+            val bitmap = dominant?.let { angleSources[it]?.bitmap } ?: sourceBitmap
+                ?: return null
             if (!swapEnabled) return null
             synchronized(snapshotLock) {
                 if (!snapshotValid || snapshotIndexCount == 0) return null
@@ -903,7 +1139,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     hairWidth = hairWidthNorm,
                     hairHeight = hairHeightNorm,
                     hairRollDeg = hairRollSnapshot,
-                    hairAlpha = hairAlphaSnapshot
+                    hairAlpha = hairAlphaSnapshot,
+                    shades = snapshotShades.copyOf(),
+                    grain = grainValue
                 )
             }
         }
@@ -916,7 +1154,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         private const val SOURCE_FACE_WIDTH_FRAC = 0.52f
         private const val SNAPSHOT_MAX_AGE_MS = 200L
         private const val WATCHDOG_REDRAW_MS = 260L
-        private const val TOTAL_VERTICES = FaceMesh.VERTEX_COUNT + 36
+        private const val TOTAL_VERTICES = FaceMesh.VERTEX_COUNT + 72
 
         /** Expression landmarks take at least this much of each new frame. */
         private const val EXPRESSION_ALPHA = 0.90f
@@ -974,5 +1212,9 @@ data class MeshSnapshot(
     val hairWidth: Float = 0f,
     val hairHeight: Float = 0f,
     val hairRollDeg: Float = 0f,
-    val hairAlpha: Float = 0f
+    val hairAlpha: Float = 0f,
+    /** Per-vertex directional-light shade multiplier (v1.4.7). */
+    val shades: FloatArray = FloatArray(0),
+    /** Camera-noise-matched grain amount 0..0.035 (v1.4.7). */
+    val grain: Float = 0f
 )

@@ -152,9 +152,14 @@ class OverlaySnapshotExportTest {
                 assertTrue("centre alpha", snapshot.alphas[1] > 0.99f)
                 val ovalAlphas = FaceMesh.FACE_OVAL.map { snapshot.alphas[it] }
                 assertTrue("oval opaque full coverage", ovalAlphas.min() > 0.99f)
-                val borderAlphas = (FaceMesh.VERTEX_COUNT until snapshot.alphas.size)
+                // v1.4.7: two border rings from undisplaced oval — mid
+                // ring feathered (~0.45), outer ring transparent.
+                val midAlphas = (FaceMesh.VERTEX_COUNT until FaceMesh.VERTEX_COUNT + 36)
                     .map { snapshot.alphas[it] }
-                assertTrue("border ring transparent", borderAlphas.max() < 0.01f)
+                val outerAlphas = (FaceMesh.VERTEX_COUNT + 36 until snapshot.alphas.size)
+                    .map { snapshot.alphas[it] }
+                assertTrue("mid ring feathered", midAlphas.max() in 0.2f..0.6f)
+                assertTrue("outer ring transparent", outerAlphas.max() < 0.01f)
                 // Mouth hole: no triangle fully inside the inner lips.
                 val innerLips = setOf(
                     78, 191, 80, 81, 82, 13, 312, 311, 310, 415,

@@ -631,16 +631,21 @@ class VideoRecorder(
         )
 
         private val meshPositions: FloatBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 36) * 2 * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 72) * 2 * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshTexCoords: FloatBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 36) * 2 * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 72) * 2 * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshAlphas: FloatBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 36) * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 72) * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        private val meshShades: FloatBuffer =
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 72) * 4)
+                .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        private val hairShades: FloatBuffer =
+            ByteBuffer.allocateDirect(4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshIndices: ShortBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.TRIANGLES.size + 36 * 6) * 2)
+            ByteBuffer.allocateDirect((FaceMesh.TRIANGLES.size + 36 * 12) * 2)
                 .order(ByteOrder.nativeOrder()).asShortBuffer()
 
         init {
@@ -730,6 +735,13 @@ class VideoRecorder(
             meshAlphas.clear()
             meshAlphas.put(mesh.alphas)
             meshAlphas.flip()
+            meshShades.clear()
+            if (mesh.shades.size == mesh.alphas.size) {
+                meshShades.put(mesh.shades)
+            } else {
+                repeat(mesh.alphas.size) { meshShades.put(1f) }
+            }
+            meshShades.flip()
             meshIndices.clear()
             meshIndices.put(mesh.indices)
             meshIndices.flip()
@@ -782,6 +794,9 @@ class VideoRecorder(
                 bindAttrib(meshProgram, "aPosition", hairPositions, 2)
                 bindAttrib(meshProgram, "aTexCoord", hairTexCoords, 2)
                 bindAttrib(meshProgram, "aAlpha", hairAlphas, 1)
+                hairShades.clear(); repeat(4) { hairShades.put(1f) }; hairShades.flip()
+                bindAttrib(meshProgram, "aShade", hairShades, 1)
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(meshProgram, "uGrain"), 0f)
                 GLES20.glUniform1i(GLES20.glGetUniformLocation(meshProgram, "uTexture"), 0)
                 GLES20.glUniform3f(
                     GLES20.glGetUniformLocation(meshProgram, "uColourScale"),
@@ -794,7 +809,7 @@ class VideoRecorder(
                 GLES20.glDrawElements(
                     GLES20.GL_TRIANGLES, 6, GLES20.GL_UNSIGNED_SHORT, hairIndices
                 )
-                unbindAttribs(meshProgram, "aPosition", "aTexCoord", "aAlpha")
+                unbindAttribs(meshProgram, "aPosition", "aTexCoord", "aAlpha", "aShade")
             }
             GLES20.glUseProgram(meshProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
@@ -802,6 +817,10 @@ class VideoRecorder(
             bindAttrib(meshProgram, "aPosition", meshPositions, 2)
             bindAttrib(meshProgram, "aTexCoord", meshTexCoords, 2)
             bindAttrib(meshProgram, "aAlpha", meshAlphas, 1)
+            bindAttrib(meshProgram, "aShade", meshShades, 1)
+            GLES20.glUniform1f(
+                GLES20.glGetUniformLocation(meshProgram, "uGrain"), mesh.grain
+            )
             GLES20.glUniform1i(GLES20.glGetUniformLocation(meshProgram, "uTexture"), 0)
             GLES20.glUniform3f(
                 GLES20.glGetUniformLocation(meshProgram, "uColourScale"),
@@ -816,7 +835,7 @@ class VideoRecorder(
                 GLES20.GL_TRIANGLES, mesh.indices.size,
                 GLES20.GL_UNSIGNED_SHORT, meshIndices
             )
-            unbindAttribs(meshProgram, "aPosition", "aTexCoord", "aAlpha")
+            unbindAttribs(meshProgram, "aPosition", "aTexCoord", "aAlpha", "aShade")
             GLES20.glDisable(GLES20.GL_BLEND)
         }
 
@@ -911,12 +930,15 @@ class VideoRecorder(
                 attribute vec2 aPosition;
                 attribute vec2 aTexCoord;
                 attribute float aAlpha;
+                attribute float aShade;
                 varying vec2 vTexCoord;
                 varying float vAlpha;
+                varying float vShade;
                 void main() {
                     gl_Position = vec4(aPosition, 0.0, 1.0);
                     vTexCoord = aTexCoord;
                     vAlpha = aAlpha;
+                    vShade = aShade;
                 }
             """
             private const val MESH_FRAGMENT_SHADER = """
@@ -928,16 +950,23 @@ class VideoRecorder(
                 uniform sampler2D uTexture;
                 uniform vec3 uColourScale;
                 uniform vec3 uColourOffset;
+                uniform float uGrain;
                 varying vec2 vTexCoord;
                 varying float vAlpha;
+                varying float vShade;
                 void main() {
                     vec4 colour = texture2D(uTexture, vTexCoord);
                     // Respect texture alpha: transparent matte pixels are
                     // premultiplied black; ignoring colour.a drew them as
                     // an opaque black rectangle (v1.4.4 phone proof).
                     vec3 rgb = colour.rgb / max(colour.a, 0.004);
-                    gl_FragColor = vec4(rgb * uColourScale + uColourOffset,
-                        colour.a * vAlpha);
+                    vec3 lit = (rgb * uColourScale + uColourOffset) * vShade;
+                    // Camera-noise-matched grain (v1.4.7): deterministic
+                    // hash, subtle, seats the swap in the camera image.
+                    float hash = fract(sin(dot(gl_FragCoord.xy,
+                        vec2(12.9898, 78.233))) * 43758.5453);
+                    lit += (hash - 0.5) * uGrain;
+                    gl_FragColor = vec4(lit, colour.a * vAlpha);
                 }
             """
         }

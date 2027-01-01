@@ -57,7 +57,7 @@ sealed class PhotoDetectionResult {
  */
 class FaceLandmarkerHelper(
     private val context: Context,
-    private val onLiveResult: (landmarks: FloatArray?, imageWidth: Int, imageHeight: Int, generation: Int) -> Unit,
+    private val onLiveResult: (landmarks: FloatArray?, zDepths: FloatArray?, transformMatrix: FloatArray?, imageWidth: Int, imageHeight: Int, generation: Int, inferenceMs: Float) -> Unit,
     private val onError: (message: String) -> Unit
 ) {
     private var liveLandmarker: FaceLandmarker? = null
@@ -169,6 +169,9 @@ class FaceLandmarkerHelper(
                 if (mode == RunningMode.LIVE_STREAM) {
                     optionsBuilder
                         .setNumFaces(1)
+                    // v1.4.7 pose-aware warp: facial transformation matrix
+                    // magnitudes fused with landmark geometry (signs).
+                    .setOutputFacialTransformationMatrixes(true)
                         .setMinFaceDetectionConfidence(0.45f)
                         .setMinFacePresenceConfidence(0.45f)
                         .setMinTrackingConfidence(0.45f)
@@ -228,18 +231,25 @@ class FaceLandmarkerHelper(
         }
         val faces = result.faceLandmarks()
         if (faces.isEmpty()) {
-            onLiveResult(null, 0, 0, resultGeneration)
+            onLiveResult(null, null, null, 0, 0, resultGeneration, inferenceEmaMs)
             return
         }
         val points = faces[0]
         // Fresh array per result: the consumer may still be reading the
         // previous one when the next result lands.
         val flat = FloatArray(points.size * 2)
+        val zDepths = FloatArray(points.size)
         for (i in points.indices) {
             flat[i * 2] = points[i].x()
             flat[i * 2 + 1] = points[i].y()
+            zDepths[i] = points[i].z()
         }
-        onLiveResult(flat, resultWidth, resultHeight, resultGeneration)
+        val matrix = try {
+            result.facialTransformationMatrixes().orElse(null)?.firstOrNull()
+        } catch (t: Throwable) {
+            null
+        }
+        onLiveResult(flat, zDepths, matrix, resultWidth, resultHeight, resultGeneration, inferenceEmaMs)
     }
 
     /**

@@ -297,7 +297,7 @@ fun triangleShouldDrawV2(
  */
 class OneEuroFilter(
     private val minCutoffHz: Float = 1.9f,
-    private val beta: Float = 2.6f,
+    private val beta: Float = 3.4f,
     private val dCutoffHz: Float = 1.0f
 ) {
     private var xHat = 0f
@@ -347,10 +347,12 @@ class OneEuroFilter(
 class LandmarkStabilizer(vertexCount: Int) {
     private val filtersX = Array(vertexCount) { OneEuroFilter() }
     private val filtersY = Array(vertexCount) { OneEuroFilter() }
-    private val exprX = Array(vertexCount) { OneEuroFilter(minCutoffHz = 2.6f, beta = 0.9f) }
-    private val exprY = Array(vertexCount) { OneEuroFilter(minCutoffHz = 2.6f, beta = 0.9f) }
+    private val exprX = Array(vertexCount) { OneEuroFilter(minCutoffHz = 2.6f, beta = 1.4f) }
+    private val exprY = Array(vertexCount) { OneEuroFilter(minCutoffHz = 2.6f, beta = 1.4f) }
     private var initialized = false
     private var lastExpression: BooleanArray? = null
+    private val prevVelX = FloatArray(vertexCount)
+    private val prevVelY = FloatArray(vertexCount)
 
     fun reset(landmarks: FloatArray, count: Int) {
         for (i in 0 until count) {
@@ -409,12 +411,17 @@ class LandmarkStabilizer(vertexCount: Int) {
      */
     fun predict(out: FloatArray, count: Int, horizonMs: Long) {
         if (!initialized || horizonMs <= 0L) return
-        val h = horizonMs.coerceIn(0L, 70L) / 1000f
+        // v1.4.7: horizon <=30ms, clamp 0.018, velocity-decay gating.
+        // v1.4.6 (60ms / 0.035) overshot on shake reversal = ghost double
+        // and contributed to the floating-overlay read.
+        val h = horizonMs.coerceIn(0L, 30L)
         for (i in 0 until count) {
-            val dx = ((if (isExpressionIndex(i)) exprX[i].velocity else filtersX[i].velocity) * h)
-                .coerceIn(-MAX_PREDICT, MAX_PREDICT)
-            val dy = ((if (isExpressionIndex(i)) exprY[i].velocity else filtersY[i].velocity) * h)
-                .coerceIn(-MAX_PREDICT, MAX_PREDICT)
+            val vx = if (isExpressionIndex(i)) exprX[i].velocity else filtersX[i].velocity
+            val vy = if (isExpressionIndex(i)) exprY[i].velocity else filtersY[i].velocity
+            val dx = predictedDisplacement(vx, h, velocityDecayGate(prevVelX[i], vx))
+            val dy = predictedDisplacement(vy, h, velocityDecayGate(prevVelY[i], vy))
+            prevVelX[i] = vx
+            prevVelY[i] = vy
             // Only predict genuine motion; rest stays locked (no shake).
             if (kotlin.math.abs(dx) > PREDICT_DEADBAND) out[i * 2] += dx
             if (kotlin.math.abs(dy) > PREDICT_DEADBAND) out[i * 2 + 1] += dy
@@ -424,7 +431,7 @@ class LandmarkStabilizer(vertexCount: Int) {
     private fun isExpressionIndex(i: Int): Boolean = lastExpression?.getOrNull(i) ?: (i in EXPRESSION_INDICES)
 
     companion object {
-        const val MAX_PREDICT = 0.035f
+        const val MAX_PREDICT = 0.018f
         const val PREDICT_DEADBAND = 0.0008f
         private val EXPRESSION_INDICES: Set<Int> = setOf(
             61,185,40,39,37,0,267,269,270,409,291,375,321,405,314,17,84,181,91,146,
@@ -611,7 +618,7 @@ fun featherAlpha(ratio: Float, isOval: Boolean, yawAmount: Float): Float {
 
 /** Border-ring expansion beyond the oval: wider frontal, tighter profile. */
 fun borderExpansion(yawAmount: Float): Float =
-    1.16f - yawAmount.coerceIn(0f, 1f) * 0.07f
+    1.10f - yawAmount.coerceIn(0f, 1f) * 0.04f
 
 /**
  * Coverage displacement: outer vertices pushed outward with a smooth
@@ -621,7 +628,7 @@ fun borderExpansion(yawAmount: Float): Float =
 fun coverageDisplacement(ratio: Float, yawAmount: Float): Float {
     val t = ((ratio - 0.55f) / 0.45f).coerceIn(0f, 1f)
     val smooth = t * t * (3f - 2f * t)
-    val amount = 0.055f - yawAmount.coerceIn(0f, 1f) * 0.03f
+    val amount = 0.028f - yawAmount.coerceIn(0f, 1f) * 0.014f
     return 1f + amount * smooth
 }
 

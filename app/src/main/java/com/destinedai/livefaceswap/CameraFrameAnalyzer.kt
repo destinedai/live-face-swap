@@ -32,7 +32,8 @@ class CameraFrameAnalyzer(
     private val isFrontCamera: () -> Boolean,
     private val onFrame: (Bitmap) -> Unit,
     private val onCameraAverageColor: (Int) -> Unit,
-    private val onCameraColourStats: (ColourStats) -> Unit = {}
+    private val onCameraColourStats: (ColourStats) -> Unit = {},
+    private val onDirectionalLight: (leftLum: Float, rightLum: Float, noiseStd: Float) -> Unit = { _, _, _ -> }
 ) : ImageAnalysis.Analyzer {
 
     private var sourceBitmap: Bitmap? = null
@@ -139,6 +140,9 @@ class CameraFrameAnalyzer(
             if (frameCount % COLOUR_SAMPLE_EVERY_FRAMES == 0L) {
                 sampleAverageColor(upright)?.let(onCameraAverageColor)
                 sampleColourStats(upright)?.let(onCameraColourStats)
+                sampleDirectionalLight(upright)?.let {
+                    onDirectionalLight(it[0], it[1], it[2])
+                }
             }
 
             onFrame(upright)
@@ -271,6 +275,47 @@ class CameraFrameAnalyzer(
         val (mg, sg) = meanStd(sumG, sqG)
         val (mb, sb) = meanStd(sumB, sqB)
         return ColourStats(mr, mg, mb, sr, sg, sb)
+    }
+
+    /**
+     * Left/right face luminance (directional lighting) + camera noise
+     * estimate (mean absolute neighbour difference in the face region).
+     * Returns [leftLum, rightLum, noiseStd] or null without a face.
+     */
+    private fun sampleDirectionalLight(bitmap: Bitmap): FloatArray? {
+        val region = faceRegion ?: return null
+        if (region[2] <= region[0] || region[3] <= region[1]) return null
+        val insetX = (region[2] - region[0]) * 0.18f
+        val insetY = (region[3] - region[1]) * 0.25f
+        val startX = ((region[0] + insetX) * bitmap.width).toInt().coerceIn(0, bitmap.width - 2)
+        val endX = ((region[2] - insetX) * bitmap.width).toInt().coerceIn(startX + 2, bitmap.width)
+        val startY = ((region[1] + insetY) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val endY = ((region[3] - insetY) * bitmap.height).toInt().coerceIn(startY + 1, bitmap.height)
+        val midX = (startX + endX) / 2
+        var leftSum = 0.0; var leftCount = 0
+        var rightSum = 0.0; var rightCount = 0
+        var noiseSum = 0.0; var noiseCount = 0
+        var y = startY
+        while (y < endY) {
+            var x = startX
+            while (x < endX - 1) {
+                val p = bitmap.getPixel(x, y)
+                val lum = 0.299 * Color.red(p) + 0.587 * Color.green(p) + 0.114 * Color.blue(p)
+                if (x < midX) { leftSum += lum; leftCount++ }
+                else { rightSum += lum; rightCount++ }
+                val q = bitmap.getPixel(x + 1, y)
+                val lumQ = 0.299 * Color.red(q) + 0.587 * Color.green(q) + 0.114 * Color.blue(q)
+                noiseSum += kotlin.math.abs(lum - lumQ); noiseCount++
+                x += maxOf(3, (endX - startX) / 24)
+            }
+            y += maxOf(3, (endY - startY) / 16)
+        }
+        if (leftCount == 0 || rightCount == 0 || noiseCount == 0) return null
+        return floatArrayOf(
+            (leftSum / leftCount).toFloat(),
+            (rightSum / rightCount).toFloat(),
+            (noiseSum / noiseCount).toFloat()
+        )
     }
 
     companion object {

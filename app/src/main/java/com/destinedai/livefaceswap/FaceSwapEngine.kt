@@ -42,6 +42,35 @@ interface FaceSwapEngine {
      */
     fun updateTarget(landmarks: FloatArray?, frameWidth: Int, frameHeight: Int)
 
+    /**
+     * v1.4.7: live landmarks plus MediaPipe z depths and the facial
+     * transformation matrix (column-major 4x4) for pose-aware skull
+     * warping. Default ignores the extras.
+     */
+    fun updateTargetWithPose(
+        landmarks: FloatArray?,
+        zDepths: FloatArray?,
+        transformMatrix: FloatArray?,
+        frameWidth: Int,
+        frameHeight: Int,
+        inferenceMs: Float
+    ) {
+        updateTarget(landmarks, frameWidth, frameHeight)
+    }
+
+    /**
+     * Adds an extra source photo for a turned angle (3/4 or side),
+     * auto-selected/blended by live yaw. The front photo alone always
+     * fully works; angle photos only improve turns.
+     */
+    fun addAngleSource(bitmap: Bitmap, landmarks: FloatArray, averageColor: Int, yawDeg: Float) {}
+
+    /** Source mouth-interior colour (no grey hole, ever). */
+    fun setMouthInteriorColor(r: Float, g: Float, b: Float) {}
+
+    /** Live directional lighting + camera noise estimate. */
+    fun updateDirectionalLight(leftLum: Float, rightLum: Float, noiseStd: Float) {}
+
     /** Supplies the camera face area's average colour for colour matching. */
     fun updateCameraAverageColor(color: Int)
 

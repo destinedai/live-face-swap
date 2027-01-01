@@ -161,6 +161,9 @@ class MainActivity : ComponentActivity() {
      *  texture/snapshot may still reference the previous bitmap. */
     private val retiredSourceBitmaps = mutableListOf<Bitmap>()
 
+    /** True when the next picked photo is an extra angle (3/4 / side). */
+    @Volatile private var pendingAnglePhoto = false
+
     /** Incremented per photo pick; stale decode results are discarded. */
     @Volatile private var photoGeneration = 0
 
@@ -313,10 +316,12 @@ class MainActivity : ComponentActivity() {
 
         landmarkerHelper = FaceLandmarkerHelper(
             context = this,
-            onLiveResult = { landmarks, width, height, generation ->
+            onLiveResult = { landmarks, zDepths, matrix, width, height, generation, inferenceMs ->
                 if (debugFakeFace) return@FaceLandmarkerHelper
                 if (generation != cameraGeneration) return@FaceLandmarkerHelper
-                swapEngine.updateTarget(landmarks, width, height)
+                swapEngine.updateTargetWithPose(
+                    landmarks, zDepths, matrix, width, height, inferenceMs
+                )
                 frameAnalyzer?.setFaceRegion(landmarks)
                 // Fully automatic quality: measured inference EMA drives
                 // the analysis downscale, checked at most twice a second.
@@ -349,9 +354,21 @@ class MainActivity : ComponentActivity() {
         )
 
         faceButton.setOnClickListener {
+            pendingAnglePhoto = false
             pickPhoto.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
             )
+        }
+        // Long-press: add a 3/4-turn or side photo of the same face. The
+        // app auto-selects/blends by head turn; one photo alone still
+        // fully works. Minimal, automated — no settings to manage.
+        faceButton.setOnLongClickListener {
+            pendingAnglePhoto = true
+            setStatus(R.string.status_add_angle_photo)
+            pickPhoto.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+            true
         }
         swapToggleButton.setOnClickListener { setSwapEnabled(!swapEngine.swapEnabled) }
         flipButton = findViewById(R.id.flipButton)
@@ -949,6 +966,11 @@ class MainActivity : ComponentActivity() {
                                     if (bindGeneration == cameraGeneration && swapEngine.hasSource) {
                                         swapEngine.updateLiveColourStats(stats)
                                     }
+                                },
+                                onDirectionalLight = { left, right, noise ->
+                                    if (bindGeneration == cameraGeneration && swapEngine.hasSource) {
+                                        swapEngine.updateDirectionalLight(left, right, noise)
+                                    }
                                 }
                             )
                         frameAnalyzer = analyzer
@@ -1034,7 +1056,18 @@ class MainActivity : ComponentActivity() {
                 when (result) {
                     is PhotoDetectionResult.Found -> {
                         val averageColor = averageFaceColor(bitmap, result.landmarks)
-                        lockInSource(bitmap, result.landmarks, averageColor, approximate = false)
+                        if (pendingAnglePhoto && swapEngine.hasSource) {
+                            pendingAnglePhoto = false
+                            val yaw = poseFromLandmarks(result.landmarks, null).yawDeg
+                            swapEngine.addAngleSource(
+                                bitmap, result.landmarks, averageColor, yaw
+                            )
+                            retiredSourceBitmaps.add(bitmap)
+                            setStatus(R.string.status_angle_photo_added)
+                        } else {
+                            pendingAnglePhoto = false
+                            lockInSource(bitmap, result.landmarks, averageColor, approximate = false)
+                        }
                     }
                     PhotoDetectionResult.NoFace -> {
                         // Never dead-end on an ordinary photo: swap with
@@ -1072,6 +1105,9 @@ class MainActivity : ComponentActivity() {
         if (landmarks != null) {
             swapEngine.setSource(bitmap, landmarks, averageColor)
             swapEngine.setSourceColourStats(faceColourStats(bitmap, landmarks))
+            sampleMouthColour(bitmap, landmarks)?.let {
+                swapEngine.setMouthInteriorColor(it[0], it[1], it[2])
+            }
             val hair = buildHairLayer(bitmap, landmarks)
             swapEngine.setHairLayer(hair?.first, hair?.second)
             hair?.first?.let { retiredSourceBitmaps.add(it) }
@@ -1090,6 +1126,25 @@ class MainActivity : ComponentActivity() {
         } else {
             updateStatus()
         }
+    }
+
+    /** Source mouth-interior colour sampled between the inner lips. */
+    private fun sampleMouthColour(bitmap: Bitmap, landmarks: FloatArray): FloatArray? {
+        if (landmarks.size < 292 * 2) return null
+        var r = 0.0; var g = 0.0; var b = 0.0; var count = 0
+        for (index in intArrayOf(13, 14, 78, 308, 82, 312)) {
+            val x = (landmarks[index * 2] * bitmap.width).toInt()
+                .coerceIn(0, bitmap.width - 1)
+            val y = (landmarks[index * 2 + 1] * bitmap.height).toInt()
+                .coerceIn(0, bitmap.height - 1)
+            val pixel = bitmap.getPixel(x, y)
+            r += Color.red(pixel); g += Color.green(pixel); b += Color.blue(pixel)
+            count++
+        }
+        if (count == 0) return null
+        return floatArrayOf(
+            (r / count).toFloat(), (g / count).toFloat(), (b / count).toFloat()
+        )
     }
 
     /** Mean/std skin colour sampled around the photo's landmarks. */

@@ -267,7 +267,7 @@ class StabilizationAndColourTest {
         assertEquals(1f, featherAlpha(1f, true, 0f), 0f)
         assertEquals(1f, featherAlpha(0.99f, false, 0.5f), 0f)
         assertTrue(featherAlpha(1.08f, false, 0f) in 0.1f..0.9f)
-        assertEquals(0f, featherAlpha(1.16f, false, 0f), 0f)
+        assertEquals(0f, featherAlpha(1.10f, false, 0f), 0f) // v1.4.7 tighter border
         // Recorder quad: bottom vertices sample larger v (lower rows).
         val q = glQuadTexCoords(floatArrayOf(0f, 0f, 1f, 1f))
         assertEquals(1f, q[1], 0.001f); assertEquals(0f, q[5], 0.001f)
@@ -316,7 +316,7 @@ class StabilizationAndColourTest {
         assertTrue(poseAlphaForYaw(1f) >= 0.92f)
         // Interior features undisplaced; oval pushed out for coverage.
         assertEquals(1f, coverageDisplacement(0.2f, 0f), 0.001f)
-        assertTrue(coverageDisplacement(1f, 0f) > 1.04f)
+        assertTrue(coverageDisplacement(1f, 0f) in 1.02f..1.03f) // v1.4.7: was 1.055, floated
         assertTrue(borderExpansion(0f) > coverageDisplacement(1f, 0f))
         // Mouth: talking/closed never culls (no grey hole); wide open does.
         assertFalse(mouthInteriorShouldCull(0.16f))

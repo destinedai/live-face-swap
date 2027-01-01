@@ -39,6 +39,12 @@ check("web zoom crops frame and landmarks together",
   html.includes("cropW = video.videoWidth / zoomRatio") &&
   html.includes("(p.x - (0.5 - 0.5 / zoomRatio)) * zoomRatio"));
 check("AI load failure handled with retry", html.includes("initAi") && html.includes("aiRetry"));
+check("v147 prediction clamp 0.018 horizon 30ms",
+  html.includes("Math.min(30,dtMs*0.75)") && html.includes("Math.min(0.018"));
+check("v147 asymmetric border capped 0.02",
+  html.includes("Math.min(0.020, extNorm") && !html.includes("drawOval(1.05)"));
+check("v147 pose warp far-side compression", html.includes("farW"));
+check("v147 directional gradient", html.includes("leftLum"));
 
 try {
   const manifest = JSON.parse(
