@@ -34,6 +34,11 @@ jobs:
       - name: Check web app
         run: node scripts/check-web.js
 
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: Generate icons
         run: |
           pip install pillow==11.0.0
