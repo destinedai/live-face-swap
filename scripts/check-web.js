@@ -45,6 +45,21 @@ check("v147 asymmetric border capped 0.02",
   html.includes("Math.min(0.020, extNorm") && !html.includes("drawOval(1.05)"));
 check("v147 pose warp far-side compression", html.includes("farW"));
 check("v147 directional gradient", html.includes("leftLum"));
+check("v148 blendshapes enabled + parsed",
+  html.includes("outputFaceBlendshapes: !isImage") &&
+  html.includes('c.categoryName === "jawOpen"') &&
+  html.includes('c.categoryName === "mouthPucker"'));
+check("v148 mouth cutout scaled destination-out collar",
+  html.includes("cutScale") && html.includes('"destination-out"') &&
+  html.includes("blur(2px)"));
+check("v148 prediction lambda damping velocity gate",
+  html.includes("LAMBDA=0.6") && html.includes("Math.abs(fx.dxHat)<0.015"));
+check("v148 feather scaled by inter-ocular distance",
+  html.includes("iodPx*0.24"));
+check("v148 colour stats every 3 frames alpha 0.20",
+  html.includes("frameCount % 3 === 0") && html.includes("*0.20]"));
+check("v148 grain source-atop per-frame seed",
+  html.includes("__grainCanvas") && html.includes("grainSeedWeb"));
 
 try {
   const manifest = JSON.parse(

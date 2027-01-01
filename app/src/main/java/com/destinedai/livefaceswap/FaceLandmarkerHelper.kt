@@ -57,7 +57,7 @@ sealed class PhotoDetectionResult {
  */
 class FaceLandmarkerHelper(
     private val context: Context,
-    private val onLiveResult: (landmarks: FloatArray?, zDepths: FloatArray?, transformMatrix: FloatArray?, imageWidth: Int, imageHeight: Int, generation: Int, inferenceMs: Float) -> Unit,
+    private val onLiveResult: (landmarks: FloatArray?, zDepths: FloatArray?, transformMatrix: FloatArray?, blendshapes: FloatArray?, imageWidth: Int, imageHeight: Int, generation: Int, inferenceMs: Float) -> Unit,
     private val onError: (message: String) -> Unit
 ) {
     private var liveLandmarker: FaceLandmarker? = null
@@ -172,6 +172,10 @@ class FaceLandmarkerHelper(
                     // v1.4.7 pose-aware warp: facial transformation matrix
                     // magnitudes fused with landmark geometry (signs).
                     .setOutputFacialTransformationMatrixes(true)
+                    // v1.4.8 blendshapes (jawOpen/mouthFunnel/mouthPucker/
+                    // brows): API verified in tasks-vision 0.10.21 AAR
+                    // (setOutputFaceBlendshapes + faceBlendshapes()).
+                    .setOutputFaceBlendshapes(true)
                         .setMinFaceDetectionConfidence(0.45f)
                         .setMinFacePresenceConfidence(0.45f)
                         .setMinTrackingConfidence(0.45f)
@@ -231,7 +235,7 @@ class FaceLandmarkerHelper(
         }
         val faces = result.faceLandmarks()
         if (faces.isEmpty()) {
-            onLiveResult(null, null, null, 0, 0, resultGeneration, inferenceEmaMs)
+            onLiveResult(null, null, null, null, 0, 0, resultGeneration, inferenceEmaMs)
             return
         }
         val points = faces[0]
@@ -249,7 +253,20 @@ class FaceLandmarkerHelper(
         } catch (t: Throwable) {
             null
         }
-        onLiveResult(flat, zDepths, matrix, resultWidth, resultHeight, resultGeneration, inferenceEmaMs)
+        // Blendshapes into a fresh preallocated-size array in
+        // BLENDSHAPE_NAMES order (categoryName -> index).
+        val blendshapes = try {
+            val categories = result.faceBlendshapes().orElse(null)?.firstOrNull()
+            if (categories == null) null else FloatArray(BLENDSHAPE_NAMES.size).also { out ->
+                for (category in categories) {
+                    val index = blendshapeIndex(category.categoryName())
+                    if (index >= 0) out[index] = category.score().coerceIn(0f, 1f)
+                }
+            }
+        } catch (t: Throwable) {
+            null
+        }
+        onLiveResult(flat, zDepths, matrix, blendshapes, resultWidth, resultHeight, resultGeneration, inferenceEmaMs)
     }
 
     /**

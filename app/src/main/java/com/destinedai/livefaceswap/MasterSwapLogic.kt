@@ -197,11 +197,18 @@ fun fusePose(geometry: HeadPose, matrixMagnitudes: FloatArray?): HeadPose {
  * Returns [offsetX, offsetY] in radii.
  */
 fun poseWarpOffset(relX: Float, relY: Float, depth: Float, pose: HeadPose): FloatArray {
+    val out = FloatArray(2)
+    poseWarpOffsetInto(relX, relY, depth, pose, out)
+    return out
+}
+
+/** Preallocated hot-path variant (468 calls/frame must not allocate). */
+fun poseWarpOffsetInto(relX: Float, relY: Float, depth: Float, pose: HeadPose, out: FloatArray) {
     val yawRad = Math.toRadians(pose.yawDeg.toDouble()).toFloat()
     val pitchRad = Math.toRadians(pose.pitchDeg.toDouble()).toFloat()
     val sinYaw = sin(yawRad)
     val turn = abs(sinYaw)
-    if (turn < 0.04f && abs(pitchRad) < 0.04f) return floatArrayOf(0f, 0f)
+    if (turn < 0.04f && abs(pitchRad) < 0.04f) { out[0] = 0f; out[1] = 0f; return }
     // Far side = opposite the turn direction.
     val farWeight = ((-relX * signOf(sinYaw)) ).coerceIn(0f, 1f)
     val nearWeight = ((relX * signOf(sinYaw))).coerceIn(0f, 1f)
@@ -221,7 +228,7 @@ fun poseWarpOffset(relX: Float, relY: Float, depth: Float, pose: HeadPose): Floa
         oy = -relY * relY.coerceIn(0f, 1f) * (-sinPitch) * 0.10f
     }
     oy += sinPitch * (-depth).coerceIn(-1f, 1f) * 0.03f
-    return floatArrayOf(ox.coerceIn(-0.09f, 0.09f), oy.coerceIn(-0.07f, 0.07f))
+    out[0] = ox.coerceIn(-0.09f, 0.09f); out[1] = oy.coerceIn(-0.07f, 0.07f)
 }
 
 private fun signOf(v: Float): Float = when {
@@ -278,10 +285,18 @@ fun velocityDecayGate(prevVelocity: Float, velocity: Float): Float {
     }
 }
 
-/** Predicted displacement, hard-clamped to 0.018 normalised (was 0.035). */
+/**
+ * Predicted displacement x + lambda*tau*v (v1.4.8): tau <=30ms,
+ * lambda (velocity damping) 0.6, hard-clamped to 0.018 normalised.
+ * Below 0.015 norm/s the velocity gate sends lambda to 0 (rest lock,
+ * no shake); the decay [gate] additionally shrinks reversals.
+ */
+const val PREDICTION_LAMBDA = 0.6f
 fun predictedDisplacement(velocityPerSec: Float, horizonMs: Long, gate: Float): Float {
+    if (abs(velocityPerSec) < 0.015f) return 0f
     val h = horizonMs.coerceIn(0L, 30L) / 1000f
-    return (velocityPerSec * h * gate.coerceIn(0f, 1f)).coerceIn(-0.018f, 0.018f)
+    return (velocityPerSec * h * PREDICTION_LAMBDA * gate.coerceIn(0f, 1f))
+        .coerceIn(-0.018f, 0.018f)
 }
 
 // -------------------------------------------------------------- occlusion --
@@ -391,8 +406,11 @@ fun colourStepClamp(current: Float, target: Float, maxStep: Float): Float {
  * differences). Bounded subtle: 0..0.035. A clean source photo over a
  * noisy camera face reads as a sticker; matched grain seats it.
  */
-fun grainAmount(noiseStd: Float): Float =
-    ((noiseStd - 1.5f) / 220f).coerceIn(0f, 0.035f)
+fun grainAmount(noiseStd: Float): Float {
+    // v1.4.8: sigma 1.5..4.0 (in 1/255 units), matched to camera noise.
+    val sigma = (1.5f + (noiseStd - 2f).coerceAtLeast(0f) * 0.35f).coerceIn(1.5f, 4f)
+    return sigma / 255f
+}
 
 /** Sharpness match factor from live/source std ratio, bounded. */
 fun sharpnessMatch(liveStd: Float, sourceStd: Float): Float {
@@ -445,3 +463,564 @@ fun sourceWeights(liveYawDeg: Float, available: Set<SourceAngle>): Map<SourceAng
 /** Dominant angle for recording/single-texture paths (hysteresis-free). */
 fun dominantSource(liveYawDeg: Float, available: Set<SourceAngle>): SourceAngle? =
     sourceWeights(liveYawDeg, available).maxByOrNull { it.value }?.key
+
+// ============================================================ v1.4.8 =====
+// Gemini-valid improvements. Conflicts judged against proven fixes:
+// chunked draws KEPT (256-512 tris/call), opaque interior KEPT (feather
+// only outside oval + mouth collar), hair quality gate KEPT (ML mask
+// must pass the same gate; never a black box), One-Euro tuned values
+// KEPT (see oneEuroEffectiveCutoffHz: beta is Hz per norm/s here, so
+// the suggested 0.04-0.15 range is a different unit scale).
+
+private val labScratchA = FloatArray(3)
+private val labScratchB = FloatArray(3)
+private val labScratchC = FloatArray(3)
+
+fun smoothstep01(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    return x * x * (3f - 2f * x)
+}
+
+// ---------------------------------------------------------- blendshapes --
+
+/** Blendshape order shared by helper -> engine -> overlay (preallocated). */
+val BLENDSHAPE_NAMES: Array<String> = arrayOf(
+    "jawOpen", "mouthFunnel", "mouthPucker", "browInnerUp",
+    "browDownLeft", "browDownRight", "eyeBlinkLeft", "eyeBlinkRight",
+    "mouthSmileLeft", "mouthSmileRight"
+)
+const val BS_JAW_OPEN = 0
+const val BS_MOUTH_FUNNEL = 1
+const val BS_MOUTH_PUCKER = 2
+const val BS_BROW_INNER_UP = 3
+const val BS_BROW_DOWN_L = 4
+const val BS_BROW_DOWN_R = 5
+
+/** Index of a MediaPipe category name in [BLENDSHAPE_NAMES], or -1. */
+fun blendshapeIndex(categoryName: String?): Int {
+    if (categoryName == null) return -1
+    for (i in BLENDSHAPE_NAMES.indices) if (BLENDSHAPE_NAMES[i] == categoryName) return i
+    return -1
+}
+
+fun blendshape(values: FloatArray?, index: Int): Float =
+    if (values != null && index in values.indices) values[index].coerceIn(0f, 1f) else 0f
+
+// ---------------------------------------------------------------- mouth --
+
+/**
+ * Effective mouth openness: landmark geometry fused with jawOpen.
+ * Geometry alone lags/under-reads at close range; jawOpen alone can
+ * fire on a smile. Max of the two, jaw scaled to openness units.
+ */
+fun effectiveMouthOpenness(geometryOpenness: Float, jawOpen: Float): Float =
+    max(geometryOpenness.coerceIn(0f, 1f), jawOpen.coerceIn(0f, 1f) * 0.55f)
+
+/**
+ * Inner-lip cutout scale (toward mouth centroid). Closed/puckered/
+ * funnelled mouths shrink the hole so swapped lips meet; a genuinely
+ * open jaw opens the full hole so real teeth/tongue show. Bounded
+ * 0.12..1.0 — never inverted, never past the inner-lip ring.
+ */
+fun mouthCutoutScale(effectiveOpenness: Float, funnel: Float, pucker: Float): Float {
+    val open = smoothstep01((effectiveOpenness - 0.04f) / 0.26f)
+    var scale = 0.12f + open * 0.88f
+    scale *= 1f - funnel.coerceIn(0f, 1f) * 0.45f
+    scale *= 1f - pucker.coerceIn(0f, 1f) * 0.55f
+    return scale.coerceIn(0.10f, 1f)
+}
+
+/**
+ * Alpha of inner-lip ring vertices: 0 once the mouth is meaningfully
+ * open (real teeth show through, no clipPath DIFFERENCE needed), 1
+ * fully closed (swapped lips meet, no slit of real lip line). The
+ * ramp interpolates across the lip triangles = 2-3px collar feather.
+ */
+fun mouthInnerAlpha(effectiveOpenness: Float, funnel: Float, pucker: Float): Float {
+    val open = smoothstep01((effectiveOpenness - 0.05f) / 0.16f)
+    val pursed = max(funnel, pucker).coerceIn(0f, 1f)
+    return (1f - open * (1f - pursed * 0.7f)).coerceIn(0f, 1f)
+}
+
+/** Mouth interior triangles cull whenever the cutout is active. */
+fun mouthCutoutActive(effectiveOpenness: Float): Boolean = effectiveOpenness > 0.05f
+
+/**
+ * Warm fill is ONLY an edge fallback under the cutout collar (ring),
+ * never a disc over the teeth: alpha fades as the mouth opens wide.
+ */
+fun mouthFillRingAlpha(effectiveOpenness: Float): Float =
+    (0.92f - smoothstep01((effectiveOpenness - 0.08f) / 0.30f) * 0.55f).coerceIn(0.35f, 0.92f)
+
+// ------------------------------------------------- premultiplied colour --
+
+/**
+ * Premultiplied vertex colour packed as ARGB ints [a,r,g,b]:
+ * R'=R*a etc. Canvas.drawVertices/Skia vertex colours are
+ * premultiplied; straight RGB with alpha<1 (v1.4.7 border mid-ring:
+ * RGB 255 at alpha ~114) is invalid premultiplied data and renders
+ * as a bright/dark halo seam at the cheek. Alpha 0 => RGB exactly 0.
+ */
+fun premultipliedVertexColour(alpha: Float, r: Float, g: Float, b: Float, out: IntArray) {
+    val a = alpha.coerceIn(0f, 1f)
+    out[0] = (a * 255f).toInt().coerceIn(0, 255)
+    out[1] = (r.coerceIn(0f, 255f) * a).toInt().coerceIn(0, out[0])
+    out[2] = (g.coerceIn(0f, 255f) * a).toInt().coerceIn(0, out[0])
+    out[3] = (b.coerceIn(0f, 255f) * a).toInt().coerceIn(0, out[0])
+}
+
+/** True when a packed ARGB colour respects premultiplication (rgb<=a). */
+fun isPremultiplied(argb: Int): Boolean {
+    val a = (argb ushr 24) and 0xFF
+    return ((argb shr 16) and 0xFF) <= a &&
+        ((argb shr 8) and 0xFF) <= a && (argb and 0xFF) <= a
+}
+
+// ------------------------------------------------------- cheek feather --
+
+/**
+ * Perimeter feather width in pixels: smoothstep profile over
+ * 6-10% of face width, scaled by inter-ocular distance (IOD ~0.36
+ * face width, so 0.17-0.28 IOD). Cheeks widest, forehead/chin
+ * tighter (hairline/neck), yaw tightens. The caller additionally
+ * caps forehead extension at 0.02 normalised (v1.4.7 anti-float).
+ */
+fun featherWidthPx(iodPx: Float, faceWidthPx: Float, dirY: Float, yawAmount: Float): Float {
+    val iod = max(1f, iodPx)
+    val faceW = max(1f, faceWidthPx)
+    val y = dirY.coerceIn(-1f, 1f)
+    val fracOfFace = when {
+        y < 0f -> 0.065f + y * 0.005f   // forehead 6.0%
+        else -> 0.095f - y * 0.025f    // cheek 9.5% -> chin 7.0%
+    }
+    val byFace = faceW * fracOfFace
+    val byIod = iod * (fracOfFace / 0.36f)
+    val width = min(byFace, byIod) * (1f - yawAmount.coerceIn(0f, 1f) * 0.25f)
+    return width.coerceIn(2f, faceW * 0.10f)
+}
+
+/** Smoothstep feather alpha at normalised distance t beyond the oval. */
+fun featherProfileAlpha(t: Float): Float = 1f - smoothstep01(t)
+
+// ---------------------------------------------------- canonical / pose --
+
+/**
+ * THE canonical vertex transform (one coordinate space): view-pixel
+ * landmark -> coverage displacement about the oval centroid -> pose
+ * warp offset in oval radii. Border ring, mouth collar and snapshot
+ * all derive from these vertices; the transformation matrix
+ * translation is never applied (magnitudes only, see
+ * poseMagnitudesFromMatrix) and z enters only via the bounded warp,
+ * so pitch/translation cannot double-apply.
+ */
+fun canonicalVertex(
+    rawX: Float, rawY: Float, centroidX: Float, centroidY: Float,
+    displacement: Float, warpX: Float, warpY: Float,
+    ovalRx: Float, ovalRy: Float, out: FloatArray, outOffset: Int
+) {
+    out[outOffset] = centroidX + (rawX - centroidX) * displacement + warpX * ovalRx
+    out[outOffset + 1] = centroidY + (rawY - centroidY) * displacement + warpY * ovalRy
+}
+
+/** Pose clamps for the warp: beyond these the mesh must not chase. */
+fun clampPose(pose: HeadPose): HeadPose = HeadPose(
+    pose.yawDeg.coerceIn(-70f, 70f),
+    pose.pitchDeg.coerceIn(-35f, 35f),
+    pose.rollDeg.coerceIn(-50f, 50f)
+)
+
+/** Depth clamp: normalised z outside [-1,1] is model noise. */
+fun clampDepth(depth: Float): Float =
+    if (depth.isNaN()) 0f else depth.coerceIn(-1f, 1f)
+
+/**
+ * Brow anchoring: brow/forehead vertices take only a fraction of the
+ * pose warp (skull-anchored), scaled down further when blendshapes
+ * say the brows are actively raised/lowered — landmark motion
+ * already carries the expression, warp must not double it.
+ */
+fun browWarpScale(browInnerUp: Float, browDown: Float): Float =
+    (0.40f - max(browInnerUp, browDown).coerceIn(0f, 1f) * 0.20f).coerceIn(0.20f, 0.40f)
+
+val BROW_LANDMARKS: Set<Int> = setOf(
+    70, 63, 105, 66, 107, 55, 65, 52, 53, 46,
+    336, 296, 334, 293, 300, 276, 283, 282, 295, 285, 10, 338, 297, 332, 284,
+    67, 109, 103, 54, 21, 162, 127, 234
+)
+
+// ------------------------------------------------------------- One-Euro --
+
+/**
+ * Effective One-Euro cutoff (Hz) at a landmark velocity in norm/s.
+ * Our beta (3.4) is Hz per (norm/s): at rest cutoff = fcmin 1.9Hz,
+ * at 0.3 norm/s head motion ~2.9Hz, at 1 norm/s ~5.3Hz. The
+ * suggested beta 0.04-0.15 only matches pixel-space coordinates
+ * (velocity ~100-1000 px/s); applying it to normalised coordinates
+ * would pin the filter at fcmin and reintroduce swimming lag.
+ * Tuned values kept; this function pins the unit conversion in tests.
+ */
+fun oneEuroEffectiveCutoffHz(minCutoffHz: Float, beta: Float, velocityNormPerSec: Float): Float =
+    minCutoffHz + beta * abs(velocityNormPerSec)
+
+// ------------------------------------------------------ yaw hysteresis --
+
+/**
+ * Multi-angle weight hysteresis: exponential smoothing with a
+ * 125ms time constant so yaw jitter near a blend boundary cannot
+ * flicker texture weights frame-to-frame (ghost shimmer). Weights
+ * always sum to 1; a single source stays exactly 1.
+ */
+class YawWeightSmoother(private val tauMs: Float = 125f) {
+    private val current = FloatArray(SourceAngle.entries.size)
+    private var initialized = false
+
+    fun reset() {
+        current.fill(0f)
+        initialized = false
+    }
+
+    /** Writes smoothed weights indexed by SourceAngle.ordinal. */
+    fun update(target: Map<SourceAngle, Float>, dtMs: Long, out: FloatArray) {
+        if (!initialized) {
+            current.fill(0f)
+            for ((angle, w) in target) current[angle.ordinal] = w
+            initialized = true
+        } else {
+            val alpha = 1f - kotlin.math.exp(-dtMs.coerceIn(1L, 250L) / tauMs)
+            for (angle in SourceAngle.entries) {
+                val t = target[angle] ?: 0f
+                current[angle.ordinal] += (t - current[angle.ordinal]) * alpha
+            }
+        }
+        var sum = 0f
+        for (v in current) sum += v
+        if (sum <= 1e-4f) {
+            out.fill(0f)
+            if (target.isNotEmpty()) out[target.keys.first().ordinal] = 1f
+            return
+        }
+        for (i in current.indices) out[i] = current[i] / sum
+    }
+}
+
+// ------------------------------------------------- occlusion discrepancy --
+
+/** sRGB (0..255) -> CIE Lab D65. Returns [L 0..100, a, b]. */
+fun srgbToLab(r: Float, g: Float, b: Float, out: FloatArray) {
+    fun linearize(c: Float): Float {
+        val s = (c / 255f).coerceIn(0f, 1f)
+        return if (s <= 0.04045f) s / 12.92f
+        else Math.pow(((s + 0.055f) / 1.055f).toDouble(), 2.4).toFloat()
+    }
+    val rl = linearize(r); val gl = linearize(g); val bl = linearize(b)
+    // sRGB D65 matrix -> XYZ, normalised by white point.
+    val x = (rl * 0.4124f + gl * 0.3576f + bl * 0.1805f) / 0.95047f
+    val y = rl * 0.2126f + gl * 0.7152f + bl * 0.0722f
+    val z = (rl * 0.0193f + gl * 0.1192f + bl * 0.9505f) / 1.08883f
+    fun f(t: Float): Float =
+        if (t > 0.008856f) Math.cbrt(t.toDouble()).toFloat() else 7.787f * t + 16f / 116f
+    val fx = f(x); val fy = f(y); val fz = f(z)
+    out[0] = 116f * fy - 16f
+    out[1] = 500f * (fx - fy)
+    out[2] = 200f * (fy - fz)
+}
+
+/** Lab -> sRGB (0..255, clamped). Inverse of [srgbToLab]. */
+fun labToSrgb(l: Float, a: Float, b: Float, out: FloatArray) {
+    val fy = (l + 16f) / 116f
+    val fx = fy + a / 500f
+    val fz = fy - b / 200f
+    fun inv(f: Float): Float {
+        val c = f * f * f
+        return if (c > 0.008856f) c else (f - 16f / 116f) / 7.787f
+    }
+    val x = inv(fx) * 0.95047f
+    val y = if (l > 903.3f * 0.008856f) {
+        val t = (l + 16f) / 116f; t * t * t
+    } else l / 903.3f
+    val z = inv(fz) * 1.08883f
+    val rl = x * 3.2406f + y * -1.5372f + z * -0.4986f
+    val gl = x * -0.9689f + y * 1.8758f + z * 0.0415f
+    val bl = x * 0.0557f + y * -0.2040f + z * 1.0570f
+    fun encode(c: Float): Float {
+        val v = c.coerceIn(0f, 1f)
+        val s = if (v <= 0.0031308f) 12.92f * v
+        else 1.055f * Math.pow(v.toDouble(), 1.0 / 2.4).toFloat() - 0.055f
+        return (s * 255f).coerceIn(0f, 255f)
+    }
+    out[0] = encode(rl); out[1] = encode(gl); out[2] = encode(bl)
+}
+
+fun labDistance(lab1: FloatArray, lab2: FloatArray): Float {
+    val dl = lab1[0] - lab2[0]; val da = lab1[1] - lab2[1]; val db = lab1[2] - lab2[2]
+    return sqrt(dl * dl + da * da + db * db)
+}
+
+/**
+ * Occlusion discrepancy alpha for one skin vertex: live colour vs
+ * expected skin (Lab deviation from the live skin median/mean) plus
+ * local texture deviation. Normal skin/lighting (dLab <= 14, texture
+ * near baseline) stays exactly 1 — no false fade. A hand/object
+ * (dLab >= 40 or texture std >= 2.2x baseline) fades to the 0.35
+ * floor, smoothstep in between. Feature vertices are excluded by
+ * the caller (lips/eyes legitimately deviate from skin).
+ */
+fun occlusionDiscrepancyAlpha(
+    liveR: Float, liveG: Float, liveB: Float,
+    skinR: Float, skinG: Float, skinB: Float,
+    localStd: Float, baselineStd: Float
+): Float {
+    // Scratch reuse: caller serialises (overlay stateLock / tests).
+    srgbToLab(liveR, liveG, liveB, labScratchA)
+    srgbToLab(skinR, skinG, skinB, labScratchB)
+    val liveLab = labScratchA; val skinLab = labScratchB
+    val dLab = labDistance(liveLab, skinLab)
+    val colourTerm = smoothstep01((dLab - 14f) / 26f)
+    val textureTerm = if (baselineStd > 3f) {
+        smoothstep01((localStd / baselineStd - 1.35f) / 0.85f)
+    } else 0f
+    val score = max(colourTerm, textureTerm * 0.85f)
+    return (1f - score * 0.65f).coerceIn(0.35f, 1f)
+}
+
+/**
+ * Dilate+feather a discrepancy alpha grid: each cell takes a blend
+ * toward the minimum of its 3x3 neighbourhood, so a hand edge fades
+ * a cell beyond the detected region instead of a hard alpha step.
+ * [grid] row-major [cols]x[rows], written into [out] (preallocated).
+ */
+fun dilateAlphaGrid(grid: FloatArray, cols: Int, rows: Int, out: FloatArray) {
+    for (y in 0 until rows) {
+        for (x in 0 until cols) {
+            var minNeighbour = 1f
+            for (dy in -1..1) for (dx in -1..1) {
+                val nx = (x + dx).coerceIn(0, cols - 1)
+                val ny = (y + dy).coerceIn(0, rows - 1)
+                minNeighbour = min(minNeighbour, grid[ny * cols + nx])
+            }
+            val centre = grid[y * cols + x]
+            out[y * cols + x] = min(centre, centre * 0.55f + minNeighbour * 0.45f)
+        }
+    }
+}
+
+// ----------------------------------------------------- Reinhard in Lab --
+
+/**
+ * Reinhard transfer in Lab (v1.4.8): source skin mean/std mapped
+ * toward live skin with kL=0.3, ka=kb=0.65 (lighting moves less
+ * than chroma so identity survives), std ratio clamped 0.65..1.45.
+ * Returns RGB affine [scaleR, offsetR, scaleG, offsetG, scaleB,
+ * offsetB] for the paint colour matrix: target mean from the Lab
+ * shift, per-channel scale from the clamped std ratio. Written
+ * into [out] (preallocated, no per-frame allocation).
+ */
+fun reinhardLabTransfer(source: ColourStats, live: ColourStats, out: FloatArray) {
+    srgbToLab(source.meanR, source.meanG, source.meanB, labScratchA)
+    srgbToLab(live.meanR, live.meanG, live.meanB, labScratchB)
+    val tL = labScratchA[0] + (labScratchB[0] - labScratchA[0]) * 0.30f
+    val tA = labScratchA[1] + (labScratchB[1] - labScratchA[1]) * 0.65f
+    val tB = labScratchA[2] + (labScratchB[2] - labScratchA[2]) * 0.65f
+    labToSrgb(tL, tA, tB, labScratchC)
+    val targetRgb = labScratchC
+    fun channel(index: Int, srcMean: Float, srcStd: Float, liveStd: Float, targetMean: Float) {
+        val rawScale = if (srcStd > 8f) liveStd / srcStd else 1f
+        val scale = (1f + (rawScale.coerceIn(0.65f, 1.45f) - 1f) * 0.55f)
+            .coerceIn(0.82f, 1.22f)
+        out[index] = scale
+        out[index + 1] = (targetMean - srcMean * scale).coerceIn(-38f, 38f)
+    }
+    channel(0, source.meanR, source.stdR, live.stdR, targetRgb[0])
+    channel(2, source.meanG, source.stdG, live.stdG, targetRgb[1])
+    channel(4, source.meanB, source.stdB, live.stdB, targetRgb[2])
+}
+
+/** Skin-sample landmark filter: exclude lips/eyes/brows from stats. */
+fun isSkinSampleLandmark(index: Int): Boolean =
+    index !in SKIN_EXCLUDE_LANDMARKS
+
+private val SKIN_EXCLUDE_LANDMARKS: Set<Int> = setOf(
+    61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17,
+    84, 181, 91, 146, 78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324,
+    318, 402, 317, 14, 87, 178, 88, 95,
+    33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246,
+    362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398,
+    70, 63, 105, 66, 107, 55, 65, 52, 53, 46,
+    336, 296, 334, 293, 300, 276, 283, 282, 295, 285
+)
+
+/** Grain midtone weight 4L(1-L): grain hides in shadows/highlights. */
+fun grainMidtoneWeight(luminance01: Float): Float {
+    val l = luminance01.coerceIn(0f, 1f)
+    return 4f * l * (1f - l)
+}
+
+// ------------------------------------------------ hair ML segmenter -----
+
+/**
+ * Hair segmenter feasibility (v1.4.8, verified in tasks-vision
+ * 0.10.21 AAR): ImageSegmenter API present (IMAGE/LIVE_STREAM,
+ * confidence + category masks). Model: MediaPipe hair_segmenter
+ * float32 v1, 781,618 bytes, Apache-2.0, official storage URL
+ * below, SHA-256 pinned in build.gradle.kts (download task verifies
+ * before bundling; mismatch fails the build, never bundles junk).
+ * Run ONCE on the uploaded photo (not per live frame): zero live
+ * latency, no competition with the landmarker. The ML matte must
+ * still pass the same quality gate as the heuristic matte; on any
+ * failure the heuristic path runs, and if that gates off, no hair
+ * layer (own hair shows) — never a black box.
+ */
+const val HAIR_MODEL_ASSET = "hair_segmenter.tflite"
+const val HAIR_MODEL_URL =
+    "https://storage.googleapis.com/mediapipe-models/image_segmenter/" +
+        "hair_segmenter/float32/1/hair_segmenter.tflite"
+const val HAIR_MODEL_BYTES = 781_618L
+
+/** Hysteresis threshold for segmenter confidence -> hair alpha. */
+fun hairConfidenceAlpha(p: Float): Float = when {
+    p >= 0.65f -> 1f
+    p <= 0.35f -> 0f
+    else -> smoothstep01((p - 0.35f) / 0.30f)
+}
+
+/**
+ * Quality gate for an ML hair matte, same spirit as
+ * [hairMatteAccepted]: kept fraction sane, border/eye-band alpha
+ * near zero, mean kept confidence high. Anything else -> reject.
+ */
+fun hairMlMatteAccepted(
+    keptFraction: Float, borderAlpha: Float, eyeBandAlpha: Float,
+    meanKeptConfidence: Float, sourceFaceWidthFrac: Float
+): Boolean {
+    if (sourceFaceWidthFrac < 0.18f || sourceFaceWidthFrac > 0.70f) return false
+    if (keptFraction < 0.04f || keptFraction > 0.50f) return false
+    if (borderAlpha > 0.08f) return false
+    if (eyeBandAlpha > 0.02f) return false
+    if (meanKeptConfidence < 0.60f) return false
+    return true
+}
+
+/**
+ * Scheduling gate if live segmentation is ever enabled: every 3rd
+ * frame (~10Hz at 30fps), never while a landmarker inference is in
+ * flight, cached mask warped on skipped frames. v1.4.8 runs the
+ * segmenter on the photo only; this pins the live policy in tests.
+ */
+fun segmenterShouldRun(frameIndex: Long, landmarkerBusy: Boolean): Boolean =
+    !landmarkerBusy && frameIndex % 3L == 0L
+
+// ------------------------------------------- flawless checklist v1.4.8 --
+
+/**
+ * Blink symmetry: if |blinkL-blinkR| > 0.08, the less-closed eye
+ * gets a bounded extra closure correction (fraction of eye height)
+ * so blinks read symmetric without forcing a wink shut. Returns
+ * [correctionL, correctionR], each 0..0.35.
+ */
+fun blinkSymmetryCorrection(blinkL: Float, blinkR: Float, out: FloatArray) {
+    val l = blinkL.coerceIn(0f, 1f)
+    val r = blinkR.coerceIn(0f, 1f)
+    val delta = abs(l - r)
+    out[0] = 0f; out[1] = 0f
+    if (delta <= 0.08f) return
+    val correction = ((delta - 0.08f) * 0.6f).coerceIn(0f, 0.35f)
+    if (l < r) out[0] = correction else out[1] = correction
+}
+
+/** Closure/reopen smoothing alpha: fast close, slightly slower reopen. */
+fun blinkSmoothingAlpha(closing: Boolean, dtMs: Long): Float =
+    smoothingAlpha(if (closing) 0.65f else 0.45f, dtMs)
+
+const val BS_EYE_BLINK_L = 6
+const val BS_EYE_BLINK_R = 7
+
+/** Warm-ivory guard: saturation (max-min)/max of a colour, 0..1. */
+fun colourSaturation(r: Float, g: Float, b: Float): Float {
+    val maxC = max(r, max(g, b))
+    if (maxC <= 0f) return 0f
+    return (maxC - min(r, min(g, b))) / maxC
+}
+
+/**
+ * Tongue depth shading alpha: only past openness 0.35 does the
+ * mouth interior need depth darkening at the collar; closed lips
+ * get exactly 0 (no bleed).
+ */
+fun tongueDepthAlpha(effectiveOpenness: Float): Float =
+    smoothstep01((effectiveOpenness - 0.35f) / 0.25f) * 0.35f
+
+/** Hairline contact AO: strip width px (6-12 @1080p, scaled) + alpha. */
+fun hairlineAoWidthPx(faceWidthPx: Float): Float =
+    (faceWidthPx * 0.018f).coerceIn(3f, 12f)
+
+fun hairlineAoAlpha(): Float = 0.14f // -14% luma, inside -8..-18%
+
+/** Fringe/hair layer alpha clamp 0.15..0.85 of full presence alpha. */
+fun fringeAlpha(presenceAlpha: Float): Float =
+    (presenceAlpha.coerceIn(0f, 1f) * 0.85f).coerceIn(0f, 0.85f)
+
+/**
+ * Expression gain by landmark class: mouth/eyes move freely (1.0),
+ * nose/brow identity landmarks are damped (0.5) in prediction so
+ * identity geometry does not swim.
+ */
+fun expressionPredictionGain(index: Int): Float = when {
+    index in BROW_LANDMARKS -> 0.5f
+    index in NOSE_LANDMARKS -> 0.5f
+    else -> 1f
+}
+
+val NOSE_LANDMARKS: Set<Int> = setOf(
+    168, 6, 197, 195, 5, 4, 1, 2, 98, 97, 326, 327, 64, 294, 115, 344
+)
+
+/**
+ * Graceful degradation tier from conditions: 0 full, 1 reduced
+ * (extreme pose OR low light OR fast motion), 2 minimal (several
+ * combined). Caller reduces grain/colour strength, never removes
+ * the face.
+ */
+fun degradationTier(yawAmount: Float, meanLuminance: Float, velocityNormPerSec: Float): Int {
+    var score = 0
+    if (yawAmount > 0.85f) score++
+    if (meanLuminance in 0.1f..45f) score++ // low light / backlight crush
+    if (velocityNormPerSec > 1.2f) score++
+    return score.coerceIn(0, 2)
+}
+
+/**
+ * Thermal quality ladder: PowerManager thermal headroom >=1.0 means
+ * throttling is imminent — step analysis quality down; <0.7 is
+ * comfortable. Returns target level 0..2 (never above current+1
+ * per call, caller applies cooldown).
+ */
+fun thermalQualityLevel(headroom: Float, currentLevel: Int): Int = when {
+    headroom.isNaN() || headroom < 0f -> currentLevel
+    headroom >= 1.0f -> min(2, currentLevel + 1)
+    headroom >= 0.85f -> max(currentLevel, 1)
+    else -> currentLevel
+}
+
+/** Perf budget: p95 frame time vs 26ms target (30fps with headroom). */
+fun perfWithinBudget(p95FrameMs: Float): Boolean = p95FrameMs <= 26f
+
+/** Voice-lip sync offset audit: DSP delay minus compensation, ms. */
+fun lipSyncOffsetMs(dspDelayMs: Float, compensationMs: Float): Float =
+    dspDelayMs - compensationMs
+
+fun lipSyncWithinTolerance(offsetMs: Float): Boolean = offsetMs in -25f..45f
+
+/**
+ * Recording bitrate audit: 720p-class 6-8Mbps, 1080p-class
+ * 12-18Mbps, scaled by pixel count from the 720x960/8Mbps anchor
+ * and clamped to the class band.
+ */
+fun recordingBitrateBps(width: Int, height: Int): Int {
+    val pixels = width.toLong() * height.toLong()
+    val scaled = (8_000_000L * pixels / (720L * 960L)).toInt()
+    return if (min(width, height) >= 1000) {
+        scaled.coerceIn(12_000_000, 18_000_000)
+    } else {
+        scaled.coerceIn(6_000_000, 14_000_000)
+    }
+}

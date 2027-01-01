@@ -23,6 +23,7 @@ import android.graphics.Matrix
 import androidx.exifinterface.media.ExifInterface
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
@@ -316,9 +317,10 @@ class MainActivity : ComponentActivity() {
 
         landmarkerHelper = FaceLandmarkerHelper(
             context = this,
-            onLiveResult = { landmarks, zDepths, matrix, width, height, generation, inferenceMs ->
+            onLiveResult = { landmarks, zDepths, matrix, blendshapes, width, height, generation, inferenceMs ->
                 if (debugFakeFace) return@FaceLandmarkerHelper
                 if (generation != cameraGeneration) return@FaceLandmarkerHelper
+                swapEngine.updateBlendshapes(blendshapes)
                 swapEngine.updateTargetWithPose(
                     landmarks, zDepths, matrix, width, height, inferenceMs
                 )
@@ -328,6 +330,23 @@ class MainActivity : ComponentActivity() {
                 val nowMs = SystemClock.uptimeMillis()
                 if (nowMs - lastAdaptiveCheckMs >= 500L) {
                     lastAdaptiveCheckMs = nowMs
+                    // Thermal ladder (API 30+ getThermalHeadroom):
+                    // step analysis quality down before throttling
+                    // makes the swap lag; perf target p95 <=26ms.
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        try {
+                            val power = getSystemService(PowerManager::class.java)
+                            val headroom = power?.getThermalHeadroom(10) ?: -1f
+                            if (adaptiveQuality.onThermalHeadroom(headroom, nowMs)) {
+                                frameAnalyzer?.analysisScale = adaptiveQuality.scale
+                                Log.i(TAG, "Thermal quality level " +
+                                    "${adaptiveQuality.level} headroom $headroom")
+                            }
+                        } catch (t: Throwable) {
+                            // Thermal API unavailable: inference EMA
+                            // ladder alone still protects the budget.
+                        }
+                    }
                     if (adaptiveQuality.onInferenceEma(
                             landmarkerHelper.inferenceEmaMs, nowMs
                         )
@@ -971,6 +990,11 @@ class MainActivity : ComponentActivity() {
                                     if (bindGeneration == cameraGeneration && swapEngine.hasSource) {
                                         swapEngine.updateDirectionalLight(left, right, noise)
                                     }
+                                },
+                                onDiscrepancyGrid = { grid, cols, rows, region ->
+                                    if (bindGeneration == cameraGeneration && swapEngine.hasSource) {
+                                        swapEngine.updateDiscrepancyGrid(grid, cols, rows, region)
+                                    }
                                 }
                             )
                         frameAnalyzer = analyzer
@@ -1154,6 +1178,8 @@ class MainActivity : ComponentActivity() {
         var sqR = 0.0; var sqG = 0.0; var sqB = 0.0
         var i = 0
         while (i < landmarks.size / 2) {
+            // Skin-only stats: lips/eyes/brows excluded (Lab transfer).
+            if (!isSkinSampleLandmark(i)) { i++; continue }
             val x = (landmarks[i * 2] * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
             val y = (landmarks[i * 2 + 1] * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
             val pixel = bitmap.getPixel(x, y)
@@ -1178,6 +1204,105 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
+     * Hair layer: ML segmenter matte when the model asset is bundled
+     * (quality-gated, hysteresis alpha), else the heuristic matte
+     * (also quality-gated). Either gate failing = no hair layer,
+     * own hair shows — never a black box. See HairSegmenter.
+     */
+    private fun buildHairLayer(
+        bitmap: Bitmap,
+        landmarks: FloatArray
+    ): Pair<Bitmap, FloatArray>? {
+        buildHairLayerMl(bitmap, landmarks)?.let { return it }
+        return buildHairLayerHeuristic(bitmap, landmarks)
+    }
+
+    private fun buildHairLayerMl(
+        bitmap: Bitmap,
+        landmarks: FloatArray
+    ): Pair<Bitmap, FloatArray>? {
+        if (landmarks.size < 455 * 2) return null
+        val mask = HairSegmenter.segmentHair(this, bitmap) ?: return null
+        var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
+        for (index in FaceMesh.FACE_OVAL) {
+            minX = minOf(minX, landmarks[index * 2])
+            maxX = maxOf(maxX, landmarks[index * 2])
+            minY = minOf(minY, landmarks[index * 2 + 1])
+            maxY = maxOf(maxY, landmarks[index * 2 + 1])
+        }
+        val faceW = maxX - minX
+        val faceH = maxY - minY
+        if (faceW <= 0.05f || faceH <= 0.05f) return null
+        val foreheadY = landmarks[10 * 2 + 1]
+        val centreX = (minX + maxX) / 2f
+        val left = (minX - faceW * 0.34f).coerceIn(0f, 1f)
+        val right = (maxX + faceW * 0.34f).coerceIn(0f, 1f)
+        val top = (foreheadY - faceH * 0.72f).coerceIn(0f, 1f)
+        val bottom = (foreheadY + faceH * 0.42f).coerceIn(0f, 1f)
+        if (right - left < 0.1f || bottom - top < 0.1f) return null
+        val srcW = ((right - left) * bitmap.width).toInt().coerceAtLeast(1)
+        val srcH = ((bottom - top) * bitmap.height).toInt().coerceAtLeast(1)
+        val outW = minOf(srcW, 512)
+        val outH = maxOf(1, srcH * outW / srcW)
+        val pixels = IntArray(outW * outH)
+        var kept = 0
+        var keptConfSum = 0.0
+        var borderAlphaSum = 0.0; var borderCount = 0
+        var eyeAlphaSum = 0.0; var eyeCount = 0
+        for (oy in 0 until outH) {
+            val normY = top + (oy.toFloat() / outH) * (bottom - top)
+            for (ox in 0 until outW) {
+                val normX = left + (ox.toFloat() / outW) * (right - left)
+                val confidence = HairSegmenter.sample(mask, normX, normY)
+                var alpha = hairConfidenceAlpha(confidence) * 0.95f
+                val sideDistance = kotlin.math.abs(normX - centreX) / faceW
+                val belowForehead = (normY - foreheadY) / faceH
+                val interiorFade = when {
+                    belowForehead <= 0.04f -> 1f
+                    sideDistance > 0.46f ->
+                        (1f - (belowForehead - 0.04f) / 0.38f).coerceIn(0f, 1f)
+                    else -> (1f - (belowForehead - 0.04f) / 0.08f).coerceIn(0f, 1f)
+                }
+                alpha *= interiorFade
+                val edgeX = minOf(ox, outW - 1 - ox).toFloat() / maxOf(1f, outW * 0.06f)
+                val edgeY = minOf(oy, outH - 1 - oy).toFloat() / maxOf(1f, outH * 0.06f)
+                alpha *= minOf(1f, edgeX, edgeY).coerceIn(0f, 1f)
+                val a = (alpha * 255f).toInt().coerceIn(0, 255)
+                if (alpha > 0.5f) { kept++; keptConfSum += confidence }
+                val borderBand = maxOf(1, (outW * 0.04f).toInt())
+                if (ox < borderBand || oy < borderBand ||
+                    ox >= outW - borderBand || oy >= outH - borderBand
+                ) { borderAlphaSum += alpha; borderCount++ }
+                if (sideDistance <= 0.46f && belowForehead > 0.12f) {
+                    eyeAlphaSum += alpha; eyeCount++
+                }
+                val sx = (normX * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+                val sy = (normY * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+                val pixel = bitmap.getPixel(sx, sy)
+                pixels[oy * outW + ox] = Color.argb(
+                    a,
+                    Color.red(pixel) * a / 255,
+                    Color.green(pixel) * a / 255,
+                    Color.blue(pixel) * a / 255
+                )
+            }
+        }
+        val accepted = hairMlMatteAccepted(
+            keptFraction = kept.toFloat() / maxOf(1, outW * outH),
+            borderAlpha = if (borderCount > 0)
+                (borderAlphaSum / borderCount).toFloat() else 1f,
+            eyeBandAlpha = if (eyeCount > 0)
+                (eyeAlphaSum / eyeCount).toFloat() else 0f,
+            meanKeptConfidence = if (kept > 0)
+                (keptConfSum / kept).toFloat() else 0f,
+            sourceFaceWidthFrac = faceW
+        )
+        if (!accepted) return null
+        val hair = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+        return hair to floatArrayOf(left, top, right - left, bottom - top, faceW)
+    }
+
+    /**
      * Builds a matted hair layer from the source photo. Heuristic matte:
      * region above/around the face oval, alpha from colour distance to the
      * background sampled at the region corners, feathered, face interior
@@ -1186,7 +1311,7 @@ class MainActivity : ComponentActivity() {
      * it looking alive rather than a hard cut-out.
      * Returns (hairBitmap, anchorRectNormalised) or null.
      */
-    private fun buildHairLayer(
+    private fun buildHairLayerHeuristic(
         bitmap: Bitmap,
         landmarks: FloatArray
     ): Pair<Bitmap, FloatArray>? {
@@ -1277,8 +1402,13 @@ class MainActivity : ComponentActivity() {
                 if (belowForehead in -0.45f..-0.05f && sideDistance <= 0.35f) {
                     sepSum += dist; sepCount++
                 }
+                // Premultiplied pixels (straight RGB at alpha<255
+                // renders as a bright fringe / black-box edge).
                 pixels[oy * outW + ox] = Color.argb(
-                    a, Color.red(pixel), Color.green(pixel), Color.blue(pixel)
+                    a,
+                    Color.red(pixel) * a / 255,
+                    Color.green(pixel) * a / 255,
+                    Color.blue(pixel) * a / 255
                 )
             }
         }

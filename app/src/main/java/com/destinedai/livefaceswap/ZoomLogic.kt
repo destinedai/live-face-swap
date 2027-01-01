@@ -114,6 +114,22 @@ class AdaptiveQualityController(
      * Feeds one measured inference EMA sample. Returns true when the
      * quality level changed (caller applies [scale] to the analyzer).
      */
+    /**
+     * Thermal ladder (v1.4.8): headroom >=1.0 steps quality down
+     * immediately (throttling imminent), >=0.85 floors at level 1.
+     * Recovery still goes through the inference-headroom streak.
+     */
+    fun onThermalHeadroom(headroom: Float, nowMs: Long): Boolean {
+        if (nowMs - lastChangeMs < cooldownMs) return false
+        val target = thermalQualityLevel(headroom, level)
+        if (target == level) return false
+        level = target
+        lastChangeMs = nowMs
+        overBudgetStreak = 0
+        headroomStreak = 0
+        return true
+    }
+
     fun onInferenceEma(emaMs: Float, nowMs: Long): Boolean {
         if (!emaMs.isFinite() || emaMs <= 0f) return false
         if (nowMs - lastChangeMs < cooldownMs) return false

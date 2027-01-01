@@ -418,8 +418,10 @@ class LandmarkStabilizer(vertexCount: Int) {
         for (i in 0 until count) {
             val vx = if (isExpressionIndex(i)) exprX[i].velocity else filtersX[i].velocity
             val vy = if (isExpressionIndex(i)) exprY[i].velocity else filtersY[i].velocity
-            val dx = predictedDisplacement(vx, h, velocityDecayGate(prevVelX[i], vx))
-            val dy = predictedDisplacement(vy, h, velocityDecayGate(prevVelY[i], vy))
+            // Expression gain: mouth/eyes free, nose/brow identity damped.
+            val gain = expressionPredictionGain(i)
+            val dx = predictedDisplacement(vx, h, velocityDecayGate(prevVelX[i], vx)) * gain
+            val dy = predictedDisplacement(vy, h, velocityDecayGate(prevVelY[i], vy)) * gain
             prevVelX[i] = vx
             prevVelY[i] = vy
             // Only predict genuine motion; rest stays locked (no shake).

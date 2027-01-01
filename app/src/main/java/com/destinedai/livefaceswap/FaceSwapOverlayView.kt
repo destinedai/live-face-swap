@@ -95,7 +95,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
     private val snapshotLock = Any()
     private val snapshotVertices = FloatArray(TOTAL_VERTICES * 2)
     private val snapshotAlphas = FloatArray(TOTAL_VERTICES)
-    private val snapshotIndices = ShortArray(FaceMesh.TRIANGLES.size + FaceMesh.FACE_OVAL.size * 12)
+    private val snapshotIndices = ShortArray(FaceMesh.TRIANGLES.size + FaceMesh.FACE_OVAL.size * 18)
     private var snapshotIndexCount = 0
     private var snapshotValid = false
     private var snapshotTimeMs = 0L
@@ -107,7 +107,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
 
     // Triangles that survive per-frame culling (mouth hole + flipped faces),
     // rebuilt each frame into this pre-allocated buffer.
-    private val activeIndices = ShortArray(FaceMesh.TRIANGLES.size + FaceMesh.FACE_OVAL.size * 12)
+    private val activeIndices = ShortArray(FaceMesh.TRIANGLES.size + FaceMesh.FACE_OVAL.size * 18)
     private var activeIndexCount = 0
 
     // Signed area of each triangle in the source photo, used to detect
@@ -211,6 +211,34 @@ class FaceSwapOverlayView @JvmOverloads constructor(
     private val baseAlphas = FloatArray(TOTAL_VERTICES)
     private val baseShades = FloatArray(TOTAL_VERTICES) { 1f }
     private val snapshotShades = FloatArray(TOTAL_VERTICES) { 1f }
+    // v1.4.8 state (all preallocated; draw path allocates nothing).
+    private val blendshapeValues = FloatArray(BLENDSHAPE_NAMES.size)
+    private val yawSmoother = YawWeightSmoother()
+    private val smoothedWeights = FloatArray(SourceAngle.entries.size)
+    private var lastWeightsMs = 0L
+    private val warpScratch = FloatArray(2)
+    private val premulScratch = IntArray(4)
+    private val baseRgb = FloatArray(TOTAL_VERTICES * 3) { 255f }
+    private val transferScratch = FloatArray(6)
+    private var discrepancyAlphas: FloatArray? = null
+    private var discrepancyCols = 0
+    private var discrepancyRows = 0
+    private val discrepancyRegion = FloatArray(4)
+    private var grainSeed = 0
+    private val grainPaint = Paint().apply { isFilterBitmap = false }
+    private val grainPath = android.graphics.Path()
+    private var grainBitmap: Bitmap? = null
+    private var grainShader: BitmapShader? = null
+    private val grainMatrix = Matrix()
+    private val blinkCorrection = FloatArray(2)
+    private var smoothedBlinkL = 0f
+    private var smoothedBlinkR = 0f
+    private val aoPaint = Paint().apply {
+        isAntiAlias = true
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val aoPath = android.graphics.Path()
 
     // Source hair layer (matted bitmap + normalised anchor rect in photo).
     private var hairBitmap: Bitmap? = null
@@ -257,6 +285,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             }
             fallbackPending = false
             fallbackRect = null
+            yawSmoother.reset()
             // New front photo = new identity: stale angle photos cleared.
             angleSources.clear()
             angleSources[SourceAngle.FRONT] = AngleSource(
@@ -340,6 +369,8 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             presence.reset()
             occlusion.reset()
             hairSway.reset()
+            yawSmoother.reset()
+            discrepancyAlphas = null
             prevCentroidX = -1f
             prevCentroidY = -1f
             headVelX = 0f
@@ -387,10 +418,12 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             imageHeight = frameHeight
             if (inferenceMs > 0f) inferenceMsEma = inferenceMs
             liveZ = zDepths?.copyOf()
-            headPose = fusePose(
+            // Canonical pose: geometry signs + matrix magnitudes only
+            // (translation never applied), clamped for the warp.
+            headPose = clampPose(fusePose(
                 poseFromLandmarks(landmarks, zDepths),
                 poseMagnitudesFromMatrix(transformMatrix)
-            )
+            ))
             val reacquired = presence.onFaceSeen(now)
 
             val count = min(FaceMesh.VERTEX_COUNT, landmarks.size / 2)
@@ -522,12 +555,12 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         synchronized(stateLock) {
             val prev = liveStats
             liveStats = if (prev == null) stats else ColourStats(
-                prev.meanR + (stats.meanR - prev.meanR) * 0.12f,
-                prev.meanG + (stats.meanG - prev.meanG) * 0.12f,
-                prev.meanB + (stats.meanB - prev.meanB) * 0.12f,
-                prev.stdR + (stats.stdR - prev.stdR) * 0.12f,
-                prev.stdG + (stats.stdG - prev.stdG) * 0.12f,
-                prev.stdB + (stats.stdB - prev.stdB) * 0.12f
+                prev.meanR + (stats.meanR - prev.meanR) * 0.20f,
+                prev.meanG + (stats.meanG - prev.meanG) * 0.20f,
+                prev.meanB + (stats.meanB - prev.meanB) * 0.20f,
+                prev.stdR + (stats.stdR - prev.stdR) * 0.20f,
+                prev.stdG + (stats.stdG - prev.stdG) * 0.20f,
+                prev.stdB + (stats.stdB - prev.stdB) * 0.20f
             )
             val stdNow = (stats.stdR + stats.stdG + stats.stdB) / 3f
             if (liveStdBaseline > 0f && occlusionColourSuspect(stdNow, liveStdBaseline)) {
@@ -598,13 +631,83 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         }
     }
 
+    override fun updateBlendshapes(values: FloatArray?) {
+        synchronized(stateLock) {
+            if (values == null) blendshapeValues.fill(0f)
+            else System.arraycopy(values, 0, blendshapeValues, 0,
+                min(values.size, blendshapeValues.size))
+        }
+    }
+
+    override fun updateDiscrepancyGrid(
+        grid: FloatArray, cols: Int, rows: Int, region: FloatArray
+    ) {
+        synchronized(stateLock) {
+            if (cols <= 0 || rows <= 0 || grid.size < cols * rows * 4) return
+            val live = liveStats
+            var skinR = live?.meanR ?: 0f
+            var skinG = live?.meanG ?: 0f
+            var skinB = live?.meanB ?: 0f
+            if (live == null) {
+                var n = 0
+                for (c in 0 until cols * rows) {
+                    skinR += grid[c * 4]; skinG += grid[c * 4 + 1]; skinB += grid[c * 4 + 2]; n++
+                }
+                if (n > 0) { skinR /= n; skinG /= n; skinB /= n }
+            }
+            val baselineStd = if (live != null) {
+                (live.stdR + live.stdG + live.stdB) / 3f
+            } else 18f
+            val raw = FloatArray(cols * rows)
+            for (c in 0 until cols * rows) {
+                raw[c] = occlusionDiscrepancyAlpha(
+                    grid[c * 4], grid[c * 4 + 1], grid[c * 4 + 2],
+                    skinR, skinG, skinB, grid[c * 4 + 3], baselineStd
+                )
+            }
+            val dilated = FloatArray(cols * rows)
+            dilateAlphaGrid(raw, cols, rows, dilated)
+            val prev = discrepancyAlphas
+            if (prev != null && prev.size == dilated.size &&
+                discrepancyCols == cols && discrepancyRows == rows
+            ) {
+                // Temporal smoothing: discrepancy alpha glides, no flicker.
+                for (i in dilated.indices) {
+                    dilated[i] = prev[i] + (dilated[i] - prev[i]) * 0.45f
+                }
+            }
+            discrepancyAlphas = dilated
+            discrepancyCols = cols
+            discrepancyRows = rows
+            System.arraycopy(region, 0, discrepancyRegion, 0, min(4, region.size))
+        }
+    }
+
+    /** Premultiplied vertex colours from base alpha/RGB at [weight]. */
+    private fun applyVertexColours(weight: Float) {
+        for (i in 0 until TOTAL_VERTICES) {
+            premultipliedVertexColour(
+                baseAlphas[i] * weight,
+                baseRgb[i * 3], baseRgb[i * 3 + 1], baseRgb[i * 3 + 2],
+                premulScratch
+            )
+            vertexColors[i] = Color.argb(
+                premulScratch[0], premulScratch[1], premulScratch[2], premulScratch[3]
+            )
+        }
+    }
+
     private fun updateColourFilter() {
         val src = sourceStats
         val live = liveStats
         if (src != null && live != null) {
             // Automatic skin-colour match: Reinhard mean/std transfer,
             // temporally smoothed so tone glides, never flickers.
-            val raw = colourTransfer(src, live)
+            // v1.4.8 Reinhard in Lab (kL 0.3, ka/kb 0.65, std ratio
+            // clamped 0.65..1.45), skin-only stats sampled every
+            // 3 frames from a downsampled crop.
+            reinhardLabTransfer(src, live, transferScratch)
+            val raw = transferScratch
             // Highlight roll-off per channel (forehead washout guard).
             val rr = highlightRolloff(raw[0], raw[1], src.meanR, src.stdR)
             val gg = highlightRolloff(raw[2], raw[3], src.meanG, src.stdG)
@@ -739,49 +842,118 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             // v1.4.7: asymmetric coverage (forehead/chin barely move),
             // pose-aware skull warp, directional shade, per-vertex
             // occlusion/lip/side alpha. Interior anchors undisplaced.
-            val opennessNow = mouthOpenness(smoothed, imageWidth, imageHeight)
-            val lipAlpha = lipFeatherAlpha(opennessNow)
+            // v1.4.8 mouth: blendshape-fused openness, inner-lip
+            // cutout scaled toward the mouth centroid, inner ring
+            // alpha 0 when open (real teeth/tongue show; alpha ramp
+            // across boundary triangles = 2-3px collar, no clipPath).
+            val jawOpen = blendshape(blendshapeValues, BS_JAW_OPEN)
+            val funnel = blendshape(blendshapeValues, BS_MOUTH_FUNNEL)
+            val pucker = blendshape(blendshapeValues, BS_MOUTH_PUCKER)
+            val opennessNow = effectiveMouthOpenness(
+                mouthOpenness(smoothed, imageWidth, imageHeight), jawOpen
+            )
+            val innerAlpha = mouthInnerAlpha(opennessNow, funnel, pucker)
+            val cutoutScale = mouthCutoutScale(opennessNow, funnel, pucker)
+            var mouthCx = 0f; var mouthCy = 0f
+            for (index in INNER_LIP_RING) {
+                mouthCx += smoothed[index * 2] * imageWidth * scale + offsetX
+                mouthCy += smoothed[index * 2 + 1] * imageHeight * scale + offsetY
+            }
+            mouthCx /= INNER_LIP_RING.size; mouthCy /= INNER_LIP_RING.size
+            // Smoothed blink state (fast close, slower reopen).
+            val blinkL = blendshape(blendshapeValues, BS_EYE_BLINK_L)
+            val blinkR = blendshape(blendshapeValues, BS_EYE_BLINK_R)
+            smoothedBlinkL += (blinkL - smoothedBlinkL) *
+                blinkSmoothingAlpha(blinkL > smoothedBlinkL, drawDt)
+            smoothedBlinkR += (blinkR - smoothedBlinkR) *
+                blinkSmoothingAlpha(blinkR > smoothedBlinkR, drawDt)
+            blinkSymmetryCorrection(smoothedBlinkL, smoothedBlinkR, blinkCorrection)
+            val eyeHeightPx = ovalRy * 0.10f
+            val browScale = browWarpScale(
+                blendshape(blendshapeValues, BS_BROW_INNER_UP),
+                max(blendshape(blendshapeValues, BS_BROW_DOWN_L),
+                    blendshape(blendshapeValues, BS_BROW_DOWN_R))
+            )
             val zArr = liveZ
             val zNose = zArr?.getOrNull(1) ?: 0f
             val zEar = if (zArr != null && zArr.size > 454) {
                 (zArr[234] + zArr[454]) / 2f
             } else 0f
+            val disc = discrepancyAlphas
             for (i in 0 until FaceMesh.VERTEX_COUNT) {
-                val rawX = smoothed[i * 2] * imageWidth * scale + offsetX
-                val rawY = smoothed[i * 2 + 1] * imageHeight * scale + offsetY
+                var rawX = smoothed[i * 2] * imageWidth * scale + offsetX
+                var rawY = smoothed[i * 2 + 1] * imageHeight * scale + offsetY
+                if (i in INNER_LIP_LANDMARKS) {
+                    rawX = mouthCx + (rawX - mouthCx) * cutoutScale
+                    rawY = mouthCy + (rawY - mouthCy) * cutoutScale
+                }
+                // Blink symmetry (delta<=0.08 target): less-closed
+                // eye's upper lid eases down by the bounded correction.
+                if (i in UPPER_LID_L) rawY += blinkCorrection[0] * eyeHeightPx
+                if (i in UPPER_LID_R) rawY += blinkCorrection[1] * eyeHeightPx
                 val ex0 = (rawX - centroidX) / ovalRx
                 val ey0 = (rawY - centroidY) / ovalRy
                 val ratio0 = hypot(ex0, ey0)
                 val dirY = if (ratio0 > 1e-4f) ey0 / ratio0 else 0f
                 val disp = coverageDisplacementV147(ratio0, dirY, yawAmount)
-                val depth = if (zArr != null && i < zArr.size) {
+                val depth = clampDepth(if (zArr != null && i < zArr.size) {
                     normalisedDepth(zArr[i], zNose, zEar)
-                } else 0f
-                val warp = poseWarpOffset(ex0, ey0, depth, headPose)
-                vertices[i * 2] = centroidX + (rawX - centroidX) * disp + warp[0] * ovalRx
-                vertices[i * 2 + 1] = centroidY + (rawY - centroidY) * disp + warp[1] * ovalRy
+                } else 0f)
+                poseWarpOffsetInto(ex0, ey0, depth, headPose, warpScratch)
+                // Brow/forehead anchoring: warp damped so expression
+                // landmark motion is never double-applied.
+                val warpScale = if (i in BROW_LANDMARKS) browScale else 1f
+                canonicalVertex(
+                    rawX, rawY, centroidX, centroidY, disp,
+                    warpScratch[0] * warpScale, warpScratch[1] * warpScale,
+                    ovalRx, ovalRy, vertices, i * 2
+                )
                 drawTexCoords[i * 2] = texCoords[i * 2]
                 drawTexCoords[i * 2 + 1] = texCoords[i * 2 + 1]
                 var alphaF = combinedSwapAlpha(1f, poseAlpha, presenceAlpha, 1f) *
                     occlusionVertexAlpha(distortion[i], occlusion.occlusionAlpha) *
                     sideSuppressionAlpha(ex0, headPose)
-                if (i in INNER_LIP_LANDMARKS) alphaF *= lipAlpha
+                if (i in INNER_LIP_LANDMARKS) {
+                    alphaF *= innerAlpha
+                } else if (disc != null && !isExpressionLandmark[i] && ratio0 > 0.30f) {
+                    // Occlusion discrepancy (skin vertices only):
+                    // hand/object deviation lowers alpha locally.
+                    val nx = smoothed[i * 2]; val ny = smoothed[i * 2 + 1]
+                    val rw = discrepancyRegion[2] - discrepancyRegion[0]
+                    val rh = discrepancyRegion[3] - discrepancyRegion[1]
+                    if (rw > 0.01f && rh > 0.01f &&
+                        nx >= discrepancyRegion[0] && nx <= discrepancyRegion[2] &&
+                        ny >= discrepancyRegion[1] && ny <= discrepancyRegion[3]
+                    ) {
+                        val gx = (((nx - discrepancyRegion[0]) / rw) *
+                            discrepancyCols).toInt().coerceIn(0, discrepancyCols - 1)
+                        val gy = (((ny - discrepancyRegion[1]) / rh) *
+                            discrepancyRows).toInt().coerceIn(0, discrepancyRows - 1)
+                        alphaF *= disc[gy * discrepancyCols + gx]
+                    }
+                }
                 baseAlphas[i] = alphaF.coerceIn(0f, 1f)
                 baseShades[i] = vertexShade(ex0, lightGradient)
-                val shade = (255f * baseShades[i]).toInt().coerceIn(0, 255)
-                vertexColors[i] = Color.argb(
-                    (baseAlphas[i] * 255f).toInt().coerceIn(0, 255), shade, shade, shade
-                )
+                val shade = (255f * baseShades[i]).coerceIn(0f, 255f)
+                baseRgb[i * 3] = shade; baseRgb[i * 3 + 1] = shade; baseRgb[i * 3 + 2] = shade
             }
-            // Border rings from the UNDISPLACED oval (v1.4.6 duplicated the
-            // displaced oval and scaled again: 1.224x, forehead smear
-            // 0.054 normalised = floating overlay). Asymmetric extension,
-            // total top <=0.02 normalised, live-skin tinted feather.
+            // Border feather rings from the UNDISPLACED oval (v1.4.6
+            // duplicated the displaced oval: forehead smear/floating).
+            // v1.4.8: 3 rings, smoothstep profile, width 6-10% of
+            // face width scaled by inter-ocular distance, forehead
+            // still capped at 0.02 normalised, live-skin tint,
+            // premultiplied colours (straight RGB caused halo seam).
             val live = liveStats
             val tint = if (live != null) {
                 edgeRingTint(live.meanR, live.meanG, live.meanB, 0.8f)
             } else floatArrayOf(255f, 255f, 255f)
             val normToPx = imageHeight * scale
+            val iodPx = hypot(
+                (smoothed[263 * 2] - smoothed[33 * 2]) * imageWidth * scale,
+                (smoothed[263 * 2 + 1] - smoothed[33 * 2 + 1]) * imageHeight * scale
+            )
+            val faceWidthPx = ovalRx * 2f
+            val ringFractions = floatArrayOf(0.34f, 0.67f, 1f)
             for (k in FaceMesh.FACE_OVAL.indices) {
                 val src = FaceMesh.FACE_OVAL[k]
                 val ox = smoothed[src * 2] * imageWidth * scale + offsetX
@@ -790,41 +962,32 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 var dy = oy - centroidY
                 val len = max(1f, hypot(dx, dy))
                 dx /= len; dy /= len
-                val extPx = borderExtensionNorm(dy, yawAmount) * normToPx
-                val mid = FaceMesh.VERTEX_COUNT + k
-                val outer = FaceMesh.VERTEX_COUNT + 36 + k
-                vertices[mid * 2] = ox + dx * extPx * 0.45f
-                vertices[mid * 2 + 1] = oy + dy * extPx * 0.45f
-                vertices[outer * 2] = ox + dx * extPx
-                vertices[outer * 2 + 1] = oy + dy * extPx
-                drawTexCoords[mid * 2] = texCoords[src * 2]
-                drawTexCoords[mid * 2 + 1] = texCoords[src * 2 + 1]
-                drawTexCoords[outer * 2] = texCoords[src * 2]
-                drawTexCoords[outer * 2 + 1] = texCoords[src * 2 + 1]
-                baseAlphas[mid] = baseAlphas[src] * 0.45f
-                baseAlphas[outer] = 0f
-                baseShades[mid] = baseShades[src]
-                baseShades[outer] = baseShades[src]
-                vertexColors[mid] = Color.argb(
-                    (baseAlphas[mid] * 255f).toInt().coerceIn(0, 255),
-                    tint[0].toInt().coerceIn(0, 255),
-                    tint[1].toInt().coerceIn(0, 255),
-                    tint[2].toInt().coerceIn(0, 255)
-                )
-                vertexColors[outer] = Color.argb(
-                    0,
-                    tint[0].toInt().coerceIn(0, 255),
-                    tint[1].toInt().coerceIn(0, 255),
-                    tint[2].toInt().coerceIn(0, 255)
-                )
+                var extPx = featherWidthPx(iodPx, faceWidthPx, dy, yawAmount)
+                if (dy < 0f) {
+                    // Anti-float cap: forehead extension <=0.02 norm.
+                    extPx = min(extPx, borderExtensionNorm(dy, yawAmount) * normToPx * 1.6f)
+                    extPx = min(extPx, 0.02f * normToPx)
+                }
+                for (ring in 0..2) {
+                    val v = FaceMesh.VERTEX_COUNT + ring * 36 + k
+                    val frac = ringFractions[ring]
+                    vertices[v * 2] = ox + dx * extPx * frac
+                    vertices[v * 2 + 1] = oy + dy * extPx * frac
+                    drawTexCoords[v * 2] = texCoords[src * 2]
+                    drawTexCoords[v * 2 + 1] = texCoords[src * 2 + 1]
+                    baseAlphas[v] = baseAlphas[src] * featherProfileAlpha(frac)
+                    baseShades[v] = baseShades[src]
+                    baseRgb[v * 3] = tint[0].coerceIn(0f, 255f)
+                    baseRgb[v * 3 + 1] = tint[1].coerceIn(0f, 255f)
+                    baseRgb[v * 3 + 2] = tint[2].coerceIn(0f, 255f)
+                }
             }
+            applyVertexColours(1f)
 
-            // Cull the mouth interior (real mouth shows through) and any
-            // triangle that has folded over while turning (signed area flipped
-            // versus the source photo), which would otherwise smear texture.
-            // Front-camera landmarks are mirrored, source-photo landmarks are
-            // not: every triangle's winding flips. Cull only triangles folded
-            // relative to the frame's overall orientation, never the whole mesh.
+            // Cull mouth interior triangles when the cutout is active
+            // (real teeth show); boundary triangles stay drawn — their
+            // inner vertices are alpha 0, forming the feather collar.
+            // Folded triangles culled relative to frame orientation.
             for (t in targetTriangleArea.indices) {
                 val a = FaceMesh.TRIANGLES[t * 3]
                 val b = FaceMesh.TRIANGLES[t * 3 + 1]
@@ -836,9 +999,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 )
             }
             val globalFlip = meshOrientationFlipped(sourceTriangleArea, targetTriangleArea)
-            val mouthOpen = mouthInteriorShouldCull(mouthOpenness(smoothed, imageWidth, imageHeight))
-            // Expected target area scale: (target oval width / source oval
-            // width)^2, so fold/stretch decisions compare like-for-like.
+            val mouthOpen = mouthCutoutActive(opennessNow)
             var srcMinX = Float.MAX_VALUE; var srcMaxX = -Float.MAX_VALUE
             for (index in FaceMesh.FACE_OVAL) {
                 srcMinX = min(srcMinX, texCoords[index * 2])
@@ -848,8 +1009,8 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             val areaScale = (ovalRx * 2f / srcOvalWidth).let { it * it }
             activeIndexCount = 0
             for (t in sourceTriangleArea.indices) {
-                if (mouthOpen && isMouthInteriorTriangle[t]) continue // filled unless wide open
-                if (mouthOpen && mouthBoundaryVertexCount[t] >= 2) continue
+                if (mouthOpen && isMouthInteriorTriangle[t]) continue
+                if (kotlin.math.abs(targetTriangleArea[t]) < 1e-6f) continue // degenerate
                 if (!triangleShouldDrawV2(
                         sourceTriangleArea[t], targetTriangleArea[t], globalFlip,
                         kotlin.math.abs(sourceTriangleArea[t]) * areaScale
@@ -859,27 +1020,22 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 activeIndices[activeIndexCount++] = FaceMesh.TRIANGLES[t * 3 + 1].toShort()
                 activeIndices[activeIndexCount++] = FaceMesh.TRIANGLES[t * 3 + 2].toShort()
             }
-            // Border feather strips (oval -> tinted mid ring -> outer).
+            // Border feather strips: oval -> ring1 -> ring2 -> outer.
             for (k in FaceMesh.FACE_OVAL.indices) {
                 val next = (k + 1) % FaceMesh.FACE_OVAL.size
-                val o0 = FaceMesh.FACE_OVAL[k]
-                val o1 = FaceMesh.FACE_OVAL[next]
-                val m0 = FaceMesh.VERTEX_COUNT + k
-                val m1 = FaceMesh.VERTEX_COUNT + next
-                val b0 = FaceMesh.VERTEX_COUNT + 36 + k
-                val b1 = FaceMesh.VERTEX_COUNT + 36 + next
-                activeIndices[activeIndexCount++] = o0.toShort()
-                activeIndices[activeIndexCount++] = o1.toShort()
-                activeIndices[activeIndexCount++] = m0.toShort()
-                activeIndices[activeIndexCount++] = o1.toShort()
-                activeIndices[activeIndexCount++] = m1.toShort()
-                activeIndices[activeIndexCount++] = m0.toShort()
-                activeIndices[activeIndexCount++] = m0.toShort()
-                activeIndices[activeIndexCount++] = m1.toShort()
-                activeIndices[activeIndexCount++] = b0.toShort()
-                activeIndices[activeIndexCount++] = m1.toShort()
-                activeIndices[activeIndexCount++] = b1.toShort()
-                activeIndices[activeIndexCount++] = b0.toShort()
+                var inner0 = FaceMesh.FACE_OVAL[k]
+                var inner1 = FaceMesh.FACE_OVAL[next]
+                for (ring in 0..2) {
+                    val outer0 = FaceMesh.VERTEX_COUNT + ring * 36 + k
+                    val outer1 = FaceMesh.VERTEX_COUNT + ring * 36 + next
+                    activeIndices[activeIndexCount++] = inner0.toShort()
+                    activeIndices[activeIndexCount++] = inner1.toShort()
+                    activeIndices[activeIndexCount++] = outer0.toShort()
+                    activeIndices[activeIndexCount++] = inner1.toShort()
+                    activeIndices[activeIndexCount++] = outer1.toShort()
+                    activeIndices[activeIndexCount++] = outer0.toShort()
+                    inner0 = outer0; inner1 = outer1
+                }
             }
             if (activeIndexCount == 0) {
                 synchronized(snapshotLock) { snapshotValid = false }
@@ -911,51 +1067,57 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             // spring sway — alive, never static.
             drawHairLayer(canvas, scale, offsetX, offsetY, drawDt,
                 poseAlpha * presenceAlpha * occlusion.occlusionAlpha)
-
-            // Mouth interior fill: dark source-mouth tone under the mesh so
-            // no grey hole can show between lip triangles at any openness.
-            drawMouthFill(canvas, scale, offsetX, offsetY,
+            drawHairlineAo(canvas, ovalRx * 2f,
                 poseAlpha * presenceAlpha * occlusion.occlusionAlpha)
-            // Chunked drawVertices: several smaller indexed draws instead of
-            // one 898-triangle call. Some GPU tile rasterizers clip/corrupt
-            // a single large indexed vertex draw (phone proof: hard
-            // half-face seam); chunking keeps every region rasterized.
-            // Multi-angle: cross-blend nearest source photos by live yaw
-            // (single photo = one pass, weight 1). Chunked draws keep
-            // every region rasterized (half-face GPU tile fix retained).
-            val weights = if (angleSources.isEmpty()) {
-                mapOf(SourceAngle.FRONT to 1f)
+
+            // Mouth warm fill ONLY as a ring under the cutout collar
+            // (canonical inner-lip vertices, EVEN_ODD hole): centre is
+            // alpha 0 so real teeth/tongue show, edge never grey.
+            drawMouthFillRing(canvas, mouthCx, mouthCy,
+                poseAlpha * presenceAlpha * occlusion.occlusionAlpha *
+                    mouthFillRingAlpha(opennessNow))
+            // Chunked drawVertices (384 tris/call): one large indexed
+            // draw clipped/corrupted on some GPU tile rasterizers
+            // (phone proof: hard half-face seam); chunking kept.
+            // Multi-angle weights with 125ms yaw hysteresis.
+            val weightDt = if (lastWeightsMs > 0L) drawNow - lastWeightsMs else 33L
+            lastWeightsMs = drawNow
+            if (angleSources.isEmpty()) {
+                smoothedWeights.fill(0f)
+                smoothedWeights[SourceAngle.FRONT.ordinal] = 1f
             } else {
-                sourceWeights(headPose.yawDeg, angleSources.keys)
+                yawSmoother.update(
+                    sourceWeights(headPose.yawDeg, angleSources.keys),
+                    weightDt, smoothedWeights
+                )
             }
-            val chunkIndices = (activeIndexCount / DRAW_CHUNKS).let {
-                max(3, it - it % 3)
+            val chunkIndices = CHUNK_TRIANGLES * 3
+            // Ascending-weight passes without allocating a sorted list.
+            val passOrder = intArrayOf(0, 1, 2)
+            for (a in 0..2) for (b in a + 1..2) {
+                if (smoothedWeights[passOrder[b]] < smoothedWeights[passOrder[a]]) {
+                    val tmp = passOrder[a]; passOrder[a] = passOrder[b]; passOrder[b] = tmp
+                }
             }
-            for ((angle, weight) in weights.entries.sortedBy { it.value }) {
+            for (ordinal in passOrder) {
+                val weight = smoothedWeights[ordinal]
                 if (weight < 0.02f) continue
+                val angle = SourceAngle.entries[ordinal]
                 val src = angleSources[angle]
                 if (src != null) {
                     paint.shader = src.shader
                     System.arraycopy(src.tex, 0, drawTexCoords, 0, src.tex.size)
                     for (k in FaceMesh.FACE_OVAL.indices) {
                         val o = FaceMesh.FACE_OVAL[k]
-                        val mid = FaceMesh.VERTEX_COUNT + k
-                        val outer = FaceMesh.VERTEX_COUNT + 36 + k
-                        drawTexCoords[mid * 2] = src.tex[o * 2]
-                        drawTexCoords[mid * 2 + 1] = src.tex[o * 2 + 1]
-                        drawTexCoords[outer * 2] = src.tex[o * 2]
-                        drawTexCoords[outer * 2 + 1] = src.tex[o * 2 + 1]
+                        for (ring in 0..2) {
+                            val v = FaceMesh.VERTEX_COUNT + ring * 36 + k
+                            drawTexCoords[v * 2] = src.tex[o * 2]
+                            drawTexCoords[v * 2 + 1] = src.tex[o * 2 + 1]
+                        }
                     }
                 }
-                if (weight < 0.999f) {
-                    for (i in 0 until TOTAL_VERTICES) {
-                        val c = vertexColors[i]
-                        vertexColors[i] = Color.argb(
-                            (baseAlphas[i] * weight * 255f).toInt().coerceIn(0, 255),
-                            Color.red(c), Color.green(c), Color.blue(c)
-                        )
-                    }
-                }
+                // Premultiplied colours at this pass weight.
+                applyVertexColours(weight)
                 var indexOffset = 0
                 while (indexOffset < activeIndexCount) {
                     val count = min(chunkIndices, activeIndexCount - indexOffset)
@@ -971,31 +1133,32 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     )
                     indexOffset += count
                 }
-                // Restore full-alpha colours for the next pass/snapshot.
-                if (weight < 0.999f) {
-                    for (i in 0 until TOTAL_VERTICES) {
-                        val c = vertexColors[i]
-                        vertexColors[i] = Color.argb(
-                            (baseAlphas[i] * 255f).toInt().coerceIn(0, 255),
-                            Color.red(c), Color.green(c), Color.blue(c)
-                        )
-                    }
+            }
+            applyVertexColours(1f)
+            // Preview grain (recording shader has its own): noise
+            // clipped to the oval, per-frame seed offset, sigma
+            // 1.5-4/255 matched to camera noise.
+            drawPreviewGrain(canvas, centroidX, centroidY,
+                poseAlpha * presenceAlpha * occlusion.occlusionAlpha)
+            // Dominant source texcoords for the recording snapshot
+            // (from hysteresis-smoothed weights).
+            var dominantOrdinal = SourceAngle.FRONT.ordinal
+            for (ordinal in smoothedWeights.indices) {
+                if (smoothedWeights[ordinal] > smoothedWeights[dominantOrdinal]) {
+                    dominantOrdinal = ordinal
                 }
             }
-            // Dominant source texcoords for the recording snapshot.
-            val dominant = dominantSource(headPose.yawDeg, angleSources.keys)
-            val domSrc = dominant?.let { angleSources[it] }
+            val domSrc = angleSources[SourceAngle.entries[dominantOrdinal]]
             if (domSrc != null) {
                 paint.shader = domSrc.shader
                 System.arraycopy(domSrc.tex, 0, drawTexCoords, 0, domSrc.tex.size)
                 for (k in FaceMesh.FACE_OVAL.indices) {
                     val o = FaceMesh.FACE_OVAL[k]
-                    val mid = FaceMesh.VERTEX_COUNT + k
-                    val outer = FaceMesh.VERTEX_COUNT + 36 + k
-                    drawTexCoords[mid * 2] = domSrc.tex[o * 2]
-                    drawTexCoords[mid * 2 + 1] = domSrc.tex[o * 2 + 1]
-                    drawTexCoords[outer * 2] = domSrc.tex[o * 2]
-                    drawTexCoords[outer * 2 + 1] = domSrc.tex[o * 2 + 1]
+                    for (ring in 0..2) {
+                        val v = FaceMesh.VERTEX_COUNT + ring * 36 + k
+                        drawTexCoords[v * 2] = domSrc.tex[o * 2]
+                        drawTexCoords[v * 2 + 1] = domSrc.tex[o * 2 + 1]
+                    }
                 }
             }
         }
@@ -1003,22 +1166,97 @@ class FaceSwapOverlayView @JvmOverloads constructor(
 
     private val mouthPath = android.graphics.Path()
     private val mouthPaint = Paint().apply { isAntiAlias = true }
-    private fun drawMouthFill(canvas: Canvas, scale: Float, offsetX: Float, offsetY: Float, alpha: Float) {
+    private fun drawMouthFillRing(
+        canvas: Canvas, mouthCx: Float, mouthCy: Float, alpha: Float
+    ) {
         if (alpha <= 0.01f) return
+        // Ring between 1.22x and 0.92x the canonical inner-lip ring:
+        // warm fallback under the collar only, teeth centre untouched.
         mouthPath.reset()
-        var first = true
-        for (index in INNER_LIP_RING) {
-            val x = smoothed[index * 2] * imageWidth * scale + offsetX
-            val y = smoothed[index * 2 + 1] * imageHeight * scale + offsetY
-            if (first) { mouthPath.moveTo(x, y); first = false } else mouthPath.lineTo(x, y)
+        mouthPath.fillType = android.graphics.Path.FillType.EVEN_ODD
+        for (ringScale in floatArrayOf(1.22f, 0.92f)) {
+            var first = true
+            for (index in INNER_LIP_RING) {
+                val x = mouthCx + (vertices[index * 2] - mouthCx) * ringScale
+                val y = mouthCy + (vertices[index * 2 + 1] - mouthCy) * ringScale
+                if (first) { mouthPath.moveTo(x, y); first = false }
+                else mouthPath.lineTo(x, y)
+            }
+            mouthPath.close()
         }
-        mouthPath.close()
         val mc = mouthFillColour(mouthSampleR, mouthSampleG, mouthSampleB)
         mouthPaint.color = Color.argb(
             (235f * alpha).toInt().coerceIn(0, 255),
             mc[0].toInt(), mc[1].toInt(), mc[2].toInt()
         )
         canvas.drawPath(mouthPath, mouthPaint)
+    }
+
+    private fun drawPreviewGrain(
+        canvas: Canvas, centroidX: Float, centroidY: Float, alpha: Float
+    ) {
+        if (alpha <= 0.01f || grainValue <= 0f) return
+        if (grainBitmap == null) {
+            // Deterministic 128x128 grey noise tile, generated once.
+            val size = 128
+            val pixels = IntArray(size * size)
+            var seed = 0x2545F491
+            for (i in pixels.indices) {
+                seed = seed * 1103515245 + 12345
+                val v = 96 + ((seed ushr 16) and 0x3F) // 96..159 grey
+                pixels[i] = Color.rgb(v, v, v)
+            }
+            val bmp = Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+            grainBitmap = bmp
+            grainShader = BitmapShader(bmp, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT)
+        }
+        grainSeed = (grainSeed + 37) and 0x7FFF
+        grainMatrix.reset()
+        grainMatrix.postTranslate(
+            (grainSeed % 128).toFloat(), ((grainSeed / 128) % 128).toFloat()
+        )
+        grainShader?.setLocalMatrix(grainMatrix)
+        grainPaint.shader = grainShader
+        // Sigma 1.5-4/255 as alpha of mid-grey noise over the face.
+        grainPaint.alpha = (grainValue * 255f * 6f * alpha).toInt().coerceIn(0, 40)
+        grainPath.reset()
+        var first = true
+        for (index in FaceMesh.FACE_OVAL) {
+            val x = vertices[index * 2]; val y = vertices[index * 2 + 1]
+            if (first) { grainPath.moveTo(x, y); first = false } else grainPath.lineTo(x, y)
+        }
+        grainPath.close()
+        canvas.save()
+        canvas.clipPath(grainPath)
+        canvas.drawRect(
+            centroidX - width, centroidY - height,
+            centroidX + width, centroidY + height, grainPaint
+        )
+        canvas.restore()
+        grainPaint.shader = null
+    }
+
+    /** Hairline contact AO: darkened strip along the forehead arc. */
+    private fun drawHairlineAo(canvas: Canvas, faceWidthPx: Float, alpha: Float) {
+        if (alpha <= 0.01f) return
+        aoPath.reset()
+        var started = false
+        // Top arc of the oval (forehead/temples), canonical vertices.
+        for (k in FaceMesh.FACE_OVAL.indices) {
+            val index = FaceMesh.FACE_OVAL[k]
+            val y = vertices[index * 2 + 1]
+            val cy = vertices[1 * 2 + 1]
+            if (y > cy) continue
+            val x = vertices[index * 2]
+            if (!started) { aoPath.moveTo(x, y); started = true }
+            else aoPath.lineTo(x, y)
+        }
+        if (!started) return
+        aoPaint.strokeWidth = hairlineAoWidthPx(faceWidthPx)
+        aoPaint.color = Color.argb(
+            (hairlineAoAlpha() * alpha * 255f).toInt().coerceIn(0, 255), 18, 10, 6
+        )
+        canvas.drawPath(aoPath, aoPaint)
     }
 
     private fun drawContactShadow(
@@ -1087,7 +1325,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         )
         hairMatrix.postTranslate(centreX - hairWidthPx / 2f, centreY - hairHeightPx / 2f)
         hairMatrix.postRotate(hairSway.rollDeg, centreX, centreY)
-        hairPaint.alpha = (225f * alpha).toInt().coerceIn(0, 255)
+        hairPaint.alpha = (fringeAlpha(alpha) * 255f).toInt().coerceIn(0, 255)
         canvas.drawBitmap(hair, hairMatrix, hairPaint)
         hairCentreNormX = (centreX - offsetX) / (imageWidth * scale)
         hairCentreNormY = (centreY - offsetY) / (imageHeight * scale)
@@ -1105,8 +1343,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
      */
     fun meshSnapshot(): MeshSnapshot? {
         synchronized(stateLock) {
-            val dominant = dominantSource(headPose.yawDeg, angleSources.keys)
-            val bitmap = dominant?.let { angleSources[it]?.bitmap } ?: sourceBitmap
+            var dominantOrdinal = SourceAngle.FRONT.ordinal
+            for (ordinal in smoothedWeights.indices) {
+                if (smoothedWeights[ordinal] > smoothedWeights[dominantOrdinal]) {
+                    dominantOrdinal = ordinal
+                }
+            }
+            val bitmap = angleSources[SourceAngle.entries[dominantOrdinal]]?.bitmap
+                ?: sourceBitmap
                 ?: return null
             if (!swapEnabled) return null
             synchronized(snapshotLock) {
@@ -1149,12 +1393,12 @@ class FaceSwapOverlayView @JvmOverloads constructor(
 
     companion object {
         private const val FALLBACK_TEMPLATE_FRAMES = 12
-        private const val DRAW_CHUNKS = 8
+        private const val CHUNK_TRIANGLES = 384 // 256-512 tris/call, chunked-draw fix kept
         /** Assumed source face width fraction of photo for hair scaling. */
         private const val SOURCE_FACE_WIDTH_FRAC = 0.52f
         private const val SNAPSHOT_MAX_AGE_MS = 200L
         private const val WATCHDOG_REDRAW_MS = 260L
-        private const val TOTAL_VERTICES = FaceMesh.VERTEX_COUNT + 72
+        private const val TOTAL_VERTICES = FaceMesh.VERTEX_COUNT + 108 // 3 feather rings x 36
 
         /** Expression landmarks take at least this much of each new frame. */
         private const val EXPRESSION_ALPHA = 0.90f
@@ -1171,6 +1415,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         )
 
         /** Lips, eyelids and brows — smoothed lightly for instant sync. */
+        private val UPPER_LID_L: Set<Int> = setOf(159, 158, 160, 161, 246, 173)
+        private val UPPER_LID_R: Set<Int> = setOf(386, 385, 387, 388, 398, 466)
+
         private val isExpressionLandmark = BooleanArray(FaceMesh.VERTEX_COUNT).also { flags ->
             val expression = intArrayOf(
                 // Lips (outer + inner)

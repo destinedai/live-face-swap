@@ -87,6 +87,21 @@ interface FaceSwapEngine {
      */
     fun setHairLayer(bitmap: Bitmap?, anchorRect: FloatArray?) {}
 
+    /**
+     * v1.4.8: MediaPipe face blendshapes in [BLENDSHAPE_NAMES] order
+     * (jawOpen/mouthFunnel/mouthPucker/brows/...), preallocated by the
+     * caller and copied by the engine. Default ignores them.
+     */
+    fun updateBlendshapes(values: FloatArray?) {}
+
+    /**
+     * v1.4.8 occlusion discrepancy grid: [cols]x[rows] cells over the
+     * normalised face [region] (minX,minY,maxX,maxY), each cell
+     * [r,g,b,localStd]. Live colour/texture deviation from skin
+     * lowers swap alpha locally (hand/object over cheek).
+     */
+    fun updateDiscrepancyGrid(grid: FloatArray, cols: Int, rows: Int, region: FloatArray) {}
+
     /** Clears tracking so the mesh re-locks cleanly (e.g. camera flip). */
     fun resetTracking()
 }

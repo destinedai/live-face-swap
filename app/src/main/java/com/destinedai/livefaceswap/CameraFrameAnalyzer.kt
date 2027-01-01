@@ -33,7 +33,8 @@ class CameraFrameAnalyzer(
     private val onFrame: (Bitmap) -> Unit,
     private val onCameraAverageColor: (Int) -> Unit,
     private val onCameraColourStats: (ColourStats) -> Unit = {},
-    private val onDirectionalLight: (leftLum: Float, rightLum: Float, noiseStd: Float) -> Unit = { _, _, _ -> }
+    private val onDirectionalLight: (leftLum: Float, rightLum: Float, noiseStd: Float) -> Unit = { _, _, _ -> },
+    private val onDiscrepancyGrid: (grid: FloatArray, cols: Int, rows: Int, region: FloatArray) -> Unit = { _, _, _, _ -> }
 ) : ImageAnalysis.Analyzer {
 
     private var sourceBitmap: Bitmap? = null
@@ -46,6 +47,11 @@ class CameraFrameAnalyzer(
     private val canvas = Canvas()
     private var rowArray: ByteArray? = null
     private var frameCount = 0L
+    // Preallocated sampling buffers (v1.4.8 pipeline audit): one pixel
+    // buffer for the face crop, one discrepancy grid, reused forever.
+    private var cropPixels: IntArray? = null
+    private val discrepancyGrid = FloatArray(GRID_COLS * GRID_ROWS * 4)
+    private val discrepancyRegion = FloatArray(4)
 
     /**
      * Normalised face bounding box from the latest landmarks, used to sample
@@ -143,6 +149,7 @@ class CameraFrameAnalyzer(
                 sampleDirectionalLight(upright)?.let {
                     onDirectionalLight(it[0], it[1], it[2])
                 }
+                sampleDiscrepancyGrid(upright)
             }
 
             onFrame(upright)
@@ -247,23 +254,32 @@ class CameraFrameAnalyzer(
         val endX = ((region[2] - insetX) * bitmap.width).toInt().coerceIn(startX + 1, bitmap.width)
         val startY = ((region[1] + insetY) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
         val endY = ((region[3] - insetY) * bitmap.height).toInt().coerceIn(startY + 1, bitmap.height)
+        // Downsampled crop: ~112x112 sample grid over the skin region
+        // (96-128 target), read via one preallocated getPixels block.
+        val cropW = endX - startX
+        val cropH = endY - startY
+        val pixels = cropPixels?.takeIf { it.size >= cropW * cropH }
+            ?: IntArray(cropW * cropH).also { cropPixels = it }
+        bitmap.getPixels(pixels, 0, cropW, startX, startY, cropW, cropH)
+        val stepX = maxOf(1, cropW / 112)
+        val stepY = maxOf(1, cropH / 112)
         var count = 0
         var sumR = 0.0; var sumG = 0.0; var sumB = 0.0
         var sqR = 0.0; var sqG = 0.0; var sqB = 0.0
-        var y = startY
-        while (y < endY) {
-            var x = startX
-            while (x < endX) {
-                val pixel = bitmap.getPixel(x, y)
+        var y = 0
+        while (y < cropH) {
+            var x = 0
+            while (x < cropW) {
+                val pixel = pixels[y * cropW + x]
                 val r = Color.red(pixel).toDouble()
                 val g = Color.green(pixel).toDouble()
                 val b = Color.blue(pixel).toDouble()
                 sumR += r; sumG += g; sumB += b
                 sqR += r * r; sqG += g * g; sqB += b * b
                 count++
-                x += maxOf(3, (endX - startX) / 20)
+                x += stepX
             }
-            y += maxOf(3, (endY - startY) / 20)
+            y += stepY
         }
         if (count < 8) return null
         fun meanStd(sum: Double, sq: Double): Pair<Float, Float> {
@@ -318,10 +334,72 @@ class CameraFrameAnalyzer(
         )
     }
 
+    /**
+     * 16x16 live colour/texture grid over the face region for the
+     * occlusion discrepancy mask. Each cell: mean r,g,b + local std.
+     */
+    private fun sampleDiscrepancyGrid(bitmap: Bitmap) {
+        val region = faceRegion ?: return
+        if (region[2] <= region[0] || region[3] <= region[1]) return
+        val startX = (region[0] * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val endX = (region[2] * bitmap.width).toInt().coerceIn(startX + 1, bitmap.width)
+        val startY = (region[1] * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val endY = (region[3] * bitmap.height).toInt().coerceIn(startY + 1, bitmap.height)
+        val cropW = endX - startX
+        val cropH = endY - startY
+        val pixels = cropPixels?.takeIf { it.size >= cropW * cropH }
+            ?: IntArray(cropW * cropH).also { cropPixels = it }
+        bitmap.getPixels(pixels, 0, cropW, startX, startY, cropW, cropH)
+        for (gy in 0 until GRID_ROWS) {
+            for (gx in 0 until GRID_COLS) {
+                val cellX0 = gx * cropW / GRID_COLS
+                val cellX1 = maxOf(cellX0 + 1, (gx + 1) * cropW / GRID_COLS)
+                val cellY0 = gy * cropH / GRID_ROWS
+                val cellY1 = maxOf(cellY0 + 1, (gy + 1) * cropH / GRID_ROWS)
+                var n = 0
+                var sumR = 0.0; var sumG = 0.0; var sumB = 0.0; var sq = 0.0
+                var y = cellY0
+                while (y < cellY1) {
+                    var x = cellX0
+                    while (x < cellX1) {
+                        val pixel = pixels[y * cropW + x]
+                        val r = Color.red(pixel).toDouble()
+                        val g = Color.green(pixel).toDouble()
+                        val b = Color.blue(pixel).toDouble()
+                        sumR += r; sumG += g; sumB += b
+                        val lum = 0.299 * r + 0.587 * g + 0.114 * b
+                        sq += lum * lum
+                        n++
+                        x += maxOf(1, (cellX1 - cellX0) / 6)
+                    }
+                    y += maxOf(1, (cellY1 - cellY0) / 6)
+                }
+                val base = (gy * GRID_COLS + gx) * 4
+                if (n == 0) {
+                    discrepancyGrid[base + 3] = 0f
+                    continue
+                }
+                val meanLum = (0.299 * sumR + 0.587 * sumG + 0.114 * sumB) / n
+                val variance = maxOf(0.0, sq / n - meanLum * meanLum)
+                discrepancyGrid[base] = (sumR / n).toFloat()
+                discrepancyGrid[base + 1] = (sumG / n).toFloat()
+                discrepancyGrid[base + 2] = (sumB / n).toFloat()
+                discrepancyGrid[base + 3] = kotlin.math.sqrt(variance).toFloat()
+            }
+        }
+        discrepancyRegion[0] = region[0]; discrepancyRegion[1] = region[1]
+        discrepancyRegion[2] = region[2]; discrepancyRegion[3] = region[3]
+        onDiscrepancyGrid(discrepancyGrid, GRID_COLS, GRID_ROWS, discrepancyRegion)
+    }
+
     companion object {
         private const val TAG = "CameraFrameAnalyzer"
         private const val BYTES_PER_PIXEL = 4
         private const val POOL_SIZE = 4
-        private const val COLOUR_SAMPLE_EVERY_FRAMES = 20L
+        // v1.4.8: sample every 3 frames (~10Hz) from a downsampled
+        // 112px crop; stats smoothed alpha 0.2 in the overlay.
+        private const val COLOUR_SAMPLE_EVERY_FRAMES = 3L
+        private const val GRID_COLS = 16
+        private const val GRID_ROWS = 16
     }
 }

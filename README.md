@@ -32,6 +32,8 @@ never leave your device.
 
 ## Features
 
+*Version 1.4.8 — mouth cutout with real teeth/tongue: MediaPipe blendshapes (jawOpen/mouthFunnel/mouthPucker) scale an alpha-0 inner-lip hole with a 2–3px feather collar, warm fill only as a ring under the collar (never grey, never a disc over teeth); cheek seam fixed at the root — vertex colours are now premultiplied (straight RGB at alpha<1 was the halo), feather is a 3-ring smoothstep over 6–10% of face width scaled by inter-ocular distance, chunked draws kept (384 tris/call); one canonical coordinate space with clamped pose/depth and brow anchoring (no double-applied pitch/translation); ghost control — prediction x+λ·τ·v with λ=0.6 damping, velocity gate and 125ms yaw-weight hysteresis for angle photos; occlusion discrepancy mask (live Lab/texture deviation from skin fades only the affected cheek region, no false fade on normal skin/lighting); Reinhard colour transfer in Lab (kL 0.3, ka/kb 0.65, std ratio clamped 0.65–1.45) from skin-only stats sampled every 3 frames, grain σ1.5–4/255 with midtone weighting in preview and recording. Hair ML segmenter: API verified in tasks-vision 0.10.21 and the matte path is implemented asset-gated with the same quality gate + heuristic fallback, but the model (hair_segmenter float32 v1, 781,618 bytes, Apache-2.0) is not bundled yet — its SHA-256 could not be verified in the build sandbox, and pinning an unverified checksum could break the release build; it activates once a verified pin is bundled. Live per-frame segmentation is deliberately not used (it would compete with the landmarker); the discrepancy mask covers hand occlusion instead. Plus 1.4.7:*
+
 *Version 1.4.7 — master repair for the floating-overlay defect: border feather now grows from the undisplaced face oval with asymmetric extension (forehead ≤0.02 of frame height, was ~0.054 smear above the hairline) tinted toward your live skin; pose-aware skull warping (MediaPipe landmark depth + facial transformation matrix) foreshortens the far side and parallaxes the nose on turns so the face stays locked to the head; prediction capped at 30 ms / 0.018 with velocity-decay gating (no ghost double on shake reversal); directional left/right lighting transfer, highlight roll-off, temporal colour step clamp and camera-noise-matched grain in recordings; mouth interior filled from your photo's own mouth colour with lip feathering (never grey); stronger hand-occlusion handling (geometry + colour-variance cues, per-vertex feathered fade); optional extra angle photos — long-press the face button to add a 3/4-turn or side photo of the same face and turns auto-select/blend it (one photo alone still fully works). Honest limits: this is a landmark-mesh warp, not a neural identity model — extreme profile still stretches frontal texture (angle photos help), hand occlusion is a heuristic fade not true depth segmentation, recording uses the dominant angle photo, and offline two-pass recording enhancement is not included. Plus 1.4.6:*
 
 *Version 1.4.6 — full opaque face coverage with border-ring feather outside the oval (no cheek seam/half-face), frontal alpha exactly 1 (no fading), motion prediction (no ghost double), mouth texture fill (no grey hole), plus 1.4.5: One-Euro landmark stabilization (no shaking, no lag on head shake), culling that never removes a facial side at side angles, automatic skin-colour transfer to your live tone, hair lifted from the photo only when the matte passes a strict quality gate (otherwise your own hair shows — never a black box) and worn with spring sway, hand-over-face fade, contact shading so the face sits on the head; plus 1.4.3 zoom and adaptive quality.*
@@ -114,6 +116,23 @@ never leave your device.
 - **Capture stills** to your gallery (`Pictures/LiveFaceSwap`), with shutter
   flash and haptic feedback. Tap the screen to focus; torch toggle on the
   back camera; your last voice preset is remembered.
+
+## Phone acceptance protocol (v1.4.8)
+
+Install the release APK, load the same photo that failed before, and check in order — every item must pass on the phone, not just in tests:
+
+1. **Frontal still** — full opaque face, no half-face/seam/halo at cheeks, forehead attached (no floating smear above hairline), no shaking at rest.
+2. **Mouth** — talk, smile, open wide, pucker: real teeth/tongue show when open, lips meet when closed, no grey hole, no warm disc over teeth.
+3. **Blink** — both eyes close/reopen together, no asymmetric lag.
+4. **Head shake + side turns** — no ghost double, no floating upward, side of face never cut off, angle photo (if added) blends without flicker.
+5. **Hand occlusion** — hand over cheek fades only that region, recovers cleanly, normal skin/lighting never fades.
+6. **Hair** — hair layer only if it looks right (never a black box); sway alive on shake; hairline seated.
+7. **Zoom** — pinch/double-tap/slider front and back: mesh stays aligned at 2x and max.
+8. **Voice** — every preset incl. Natural, no feedback howl, sliders live.
+9. **Recording x2** — two consecutive recordings: swapped face, mouth cutout, grain, voice in sync with lips, upright, correct framing at zoom.
+10. **Perf** — 2 minutes continuous use: no progressive lag/heat stutter (thermal ladder steps quality down automatically).
+
+Thresholds behind the protocol: seam DeltaE ≤6 target, blink delta ≤0.08, prediction λ=0.6/τ≤30ms, p95 frame ≤26ms target, voice-lip offset −25..+45ms, recording 720p-class ≥6Mbps / 1080p-class 12–18Mbps H.264 BT.709 + AAC 48kHz.
 
 ## Install — Android and iPhone
 

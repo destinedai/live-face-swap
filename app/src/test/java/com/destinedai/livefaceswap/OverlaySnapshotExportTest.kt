@@ -9,6 +9,7 @@ import java.io.File
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -120,7 +121,7 @@ class OverlaySnapshotExportTest {
     }
 
     @Test
-    fun `snapshot opaque oval border feather mouth filled and clears on face lost`() {
+    fun `snapshot opaque oval feather rings mouth cutout and clears on face lost`() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 val overlay = activity.findViewById<FaceSwapOverlayView>(R.id.overlayView)
@@ -139,6 +140,11 @@ class OverlaySnapshotExportTest {
                     .getDeclaredMethod("onDraw", Canvas::class.java)
                 onDraw.isAccessible = true
                 // A few frames so the blend-in ramp reaches full opacity.
+                // jawOpen blendshape drives the cutout (template mouth
+                // width is degenerate, geometry openness reads 0).
+                overlay.updateBlendshapes(
+                    FloatArray(BLENDSHAPE_NAMES.size).also { it[BS_JAW_OPEN] = 1f }
+                )
                 repeat(20) {
                     ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(16))
                     overlay.updateTarget(templateLandmarks(mouthOpen = 0.035f), 480, 640)
@@ -152,14 +158,18 @@ class OverlaySnapshotExportTest {
                 assertTrue("centre alpha", snapshot.alphas[1] > 0.99f)
                 val ovalAlphas = FaceMesh.FACE_OVAL.map { snapshot.alphas[it] }
                 assertTrue("oval opaque full coverage", ovalAlphas.min() > 0.99f)
-                // v1.4.7: two border rings from undisplaced oval — mid
-                // ring feathered (~0.45), outer ring transparent.
-                val midAlphas = (FaceMesh.VERTEX_COUNT until FaceMesh.VERTEX_COUNT + 36)
+                // v1.4.8: three smoothstep feather rings from the
+                // undisplaced oval (0.72 / 0.26 / 0).
+                val ring1 = (FaceMesh.VERTEX_COUNT until FaceMesh.VERTEX_COUNT + 36)
                     .map { snapshot.alphas[it] }
-                val outerAlphas = (FaceMesh.VERTEX_COUNT + 36 until snapshot.alphas.size)
+                val ring2 = (FaceMesh.VERTEX_COUNT + 36 until FaceMesh.VERTEX_COUNT + 72)
                     .map { snapshot.alphas[it] }
-                assertTrue("mid ring feathered", midAlphas.max() in 0.2f..0.6f)
+                val outerAlphas = (FaceMesh.VERTEX_COUNT + 72 until snapshot.alphas.size)
+                    .map { snapshot.alphas[it] }
+                assertTrue("ring1 smoothstep", ring1.max() in 0.6f..0.85f)
+                assertTrue("ring2 smoothstep", ring2.max() in 0.15f..0.4f)
                 assertTrue("outer ring transparent", outerAlphas.max() < 0.01f)
+                assertEquals(FaceMesh.VERTEX_COUNT + 108, snapshot.alphas.size)
                 // Mouth hole: no triangle fully inside the inner lips.
                 val innerLips = setOf(
                     78, 191, 80, 81, 82, 13, 312, 311, 310, 415,
@@ -172,7 +182,11 @@ class OverlaySnapshotExportTest {
                     val c = snapshot.indices[t + 2].toInt()
                     if (a in innerLips && b in innerLips && c in innerLips) mouthTriangles++
                 }
-                assertTrue("mouth interior filled, no grey hole", mouthTriangles > 0)
+                // v1.4.8: mouth open => interior culled, inner ring alpha 0,
+                // real teeth show (warm fill is a ring under the collar).
+                assertTrue("mouth interior cut out", mouthTriangles == 0)
+                assertTrue("inner lip alpha zero",
+                    innerLips.all { snapshot.alphas[it] < 0.01f })
                 assertTrue("mesh has triangles", snapshot.indices.size > 2000)
                 // No visible triangulation: every interior vertex (inside
                 // 80% of the face ellipse) must be fully opaque and
@@ -181,6 +195,7 @@ class OverlaySnapshotExportTest {
                 // band feathers.
                 var interiorCount = 0
                 for (i in 0 until FaceMesh.VERTEX_COUNT) {
+                    if (i in innerLips) continue // cutout collar, alpha 0 by design
                     val ex = (snapshot.vertices[i * 2] - 0.5f) / 0.315f
                     val ey = (snapshot.vertices[i * 2 + 1] - 0.5f) / 0.40f
                     if (ex * ex + ey * ey < 0.64f) {

@@ -228,9 +228,9 @@ class VideoRecorder(
                 videoWidth = evenClamped(OUTPUT_SHORT_EDGE * targetAspect)
             }
             val outputAspect = videoWidth.toFloat() / videoHeight.toFloat()
-            val videoBitRate = (VIDEO_BIT_RATE.toLong() * videoWidth * videoHeight /
-                (OUTPUT_SHORT_EDGE.toLong() * OUTPUT_LONG_EDGE)).toInt()
-                .coerceIn(VIDEO_BIT_RATE, 14_000_000)
+            // Bitrate audit v1.4.8: 720p-class 6-14Mbps scaled,
+            // 1080p-class 12-18Mbps (see recordingBitrateBps).
+            val videoBitRate = recordingBitrateBps(videoWidth, videoHeight)
 
             val videoFormat = MediaFormat.createVideoFormat(
                 MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight
@@ -242,6 +242,24 @@ class VideoRecorder(
                 setInteger(MediaFormat.KEY_BIT_RATE, videoBitRate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_S)
+                // BT.709 SDR tagging (API 24+ keys; minSdk 26).
+                try {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_STANDARD,
+                        MediaFormat.COLOR_STANDARD_BT709
+                    )
+                    setInteger(
+                        MediaFormat.KEY_COLOR_TRANSFER,
+                        MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                    )
+                    setInteger(
+                        MediaFormat.KEY_COLOR_RANGE,
+                        MediaFormat.COLOR_RANGE_LIMITED
+                    )
+                } catch (t: Throwable) {
+                    // Encoder rejects colour keys: record untagged
+                    // rather than failing the recording.
+                }
             }
             videoCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             videoCodec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -610,6 +628,7 @@ class VideoRecorder(
         private var sourceBitmapIdentity: Bitmap? = null
         private var hairTexture: Int = 0
         private var hairBitmapIdentity: Bitmap? = null
+        private var grainFrame = 0
         private val hairPositions: FloatBuffer =
             ByteBuffer.allocateDirect(4 * 2 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val hairTexCoords: FloatBuffer =
@@ -631,21 +650,21 @@ class VideoRecorder(
         )
 
         private val meshPositions: FloatBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 72) * 2 * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 108) * 2 * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshTexCoords: FloatBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 72) * 2 * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 108) * 2 * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshAlphas: FloatBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 72) * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 108) * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshShades: FloatBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 72) * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 108) * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val hairShades: FloatBuffer =
             ByteBuffer.allocateDirect(4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshIndices: ShortBuffer =
-            ByteBuffer.allocateDirect((FaceMesh.TRIANGLES.size + 36 * 12) * 2)
+            ByteBuffer.allocateDirect((FaceMesh.TRIANGLES.size + 36 * 18) * 2)
                 .order(ByteOrder.nativeOrder()).asShortBuffer()
 
         init {
@@ -821,6 +840,11 @@ class VideoRecorder(
             GLES20.glUniform1f(
                 GLES20.glGetUniformLocation(meshProgram, "uGrain"), mesh.grain
             )
+            grainFrame++
+            GLES20.glUniform1f(
+                GLES20.glGetUniformLocation(meshProgram, "uGrainSeed"),
+                (grainFrame % 240).toFloat()
+            )
             GLES20.glUniform1i(GLES20.glGetUniformLocation(meshProgram, "uTexture"), 0)
             GLES20.glUniform3f(
                 GLES20.glGetUniformLocation(meshProgram, "uColourScale"),
@@ -951,6 +975,7 @@ class VideoRecorder(
                 uniform vec3 uColourScale;
                 uniform vec3 uColourOffset;
                 uniform float uGrain;
+                uniform float uGrainSeed;
                 varying vec2 vTexCoord;
                 varying float vAlpha;
                 varying float vShade;
@@ -961,11 +986,15 @@ class VideoRecorder(
                     // an opaque black rectangle (v1.4.4 phone proof).
                     vec3 rgb = colour.rgb / max(colour.a, 0.004);
                     vec3 lit = (rgb * uColourScale + uColourOffset) * vShade;
-                    // Camera-noise-matched grain (v1.4.7): deterministic
-                    // hash, subtle, seats the swap in the camera image.
-                    float hash = fract(sin(dot(gl_FragCoord.xy,
+                    // Grain v1.4.8: sigma 1.5-4/255, 1.5px cells,
+                    // per-frame seed, midtone weight 4L(1-L) so grain
+                    // hides in shadows/highlights like camera noise.
+                    vec2 cell = floor(gl_FragCoord.xy / 1.5);
+                    float hash = fract(sin(dot(cell + uGrainSeed,
                         vec2(12.9898, 78.233))) * 43758.5453);
-                    lit += (hash - 0.5) * uGrain;
+                    float lum = dot(clamp(lit, 0.0, 1.0),
+                        vec3(0.299, 0.587, 0.114));
+                    lit += (hash - 0.5) * uGrain * 4.0 * lum * (1.0 - lum);
                     gl_FragColor = vec4(lit, colour.a * vAlpha);
                 }
             """
