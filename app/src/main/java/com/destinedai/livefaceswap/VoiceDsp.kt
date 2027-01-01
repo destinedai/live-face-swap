@@ -90,7 +90,11 @@ class VoicePitchShifter(
     // Natural-preset bypass: a phase vocoder at ratio 1.0 still colours the
     // voice (bin remapping, phasiness), so near-neutral settings crossfade
     // to a clean delay line aligned with the vocoder latency instead.
-    private val bypassDelay = DoubleArray(fftSize)
+    // Vocoder latency is fftSize-hopSize: input sample 0 is emitted in the
+    // pull phase of the chunk that completes the first frame (samples
+    // 1536..2047 for 2048/512), so a fftSize delay line would crossfade
+    // signals 512 samples (10.7 ms) apart — audible echo/comb.
+    private val bypassDelay = DoubleArray(fftSize - hopSize)
     private var bypassWrite = 0
     private var bypassMix = 0.0
 

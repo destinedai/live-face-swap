@@ -45,6 +45,19 @@ interface FaceSwapEngine {
     /** Supplies the camera face area's average colour for colour matching. */
     fun updateCameraAverageColor(color: Int)
 
+    /** Live skin colour statistics for automatic Reinhard colour transfer. */
+    fun updateLiveColourStats(stats: ColourStats) {}
+
+    /** Source skin colour statistics from the uploaded photo. */
+    fun setSourceColourStats(stats: ColourStats?) {}
+
+    /**
+     * Source hair layer: matted hair bitmap plus its anchor rectangle in
+     * normalised source-photo coordinates (left, top, width, height), drawn
+     * anchored to the live head with spring sway so hair stays alive.
+     */
+    fun setHairLayer(bitmap: Bitmap?, anchorRect: FloatArray?) {}
+
     /** Clears tracking so the mesh re-locks cleanly (e.g. camera flip). */
     fun resetTracking()
 }

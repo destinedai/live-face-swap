@@ -32,6 +32,8 @@ never leave your device.
 
 ## Features
 
+*Version 1.4.4 — full-face stability: One-Euro landmark stabilization (no shaking, no lag on head shake), culling that never removes a facial side at side angles, automatic skin-colour transfer to your live tone, hair lifted from the photo and worn with spring sway, hand-over-face fade, contact shading so the face sits on the head; plus 1.4.3 zoom and adaptive quality.*
+
 *Version 1.4.3 — zoom (pinch, double-tap, slider pill) on front and back cameras with the swap mesh, photo and recording staying aligned at every ratio; fully automatic adaptive quality that holds the frame budget without settings; plus the 1.3.0 reliability fixes (front-camera mesh, photo recognition retries with approximate-alignment fallback, clean Natural voice bypass, voice/recording sync).*
 
 - **Real-time face swap like a camera** — full-screen preview with a clean,
@@ -225,6 +227,17 @@ frontal and near-frontal movement, talking and expressions. Known limits:
   looks best.
 - Eye gaze direction comes from the photo (eyelids/blinking sync with you);
   your real mouth interior shows through when you open your mouth.
+
+
+**Hair and hand limits (honest):** hair is lifted from your photo with an
+automatic matte and worn with the swapped face — it follows head turns and
+sways as you move. Fine strands, hair cropped out of the photo, and hair
+below the chin cannot be recreated; your own hair may show around the edges
+if it is wider than the photo's; busy backgrounds similar to hair colour can
+leak into the matte; bald/very short hair is detected and no layer is added.
+Raising a hand over your face fades the swap out so your real hand and face
+show, then it blends back — the hand is not composited in front of a
+still-visible swapped face.
 
 **Roadmap:** a neural identity-swap backend behind the
 `FaceSwapEngine` interface if a suitably licensed, phone-fast model becomes

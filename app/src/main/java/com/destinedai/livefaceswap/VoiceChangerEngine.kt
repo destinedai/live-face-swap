@@ -75,6 +75,17 @@ class VoiceChangerEngine(private val context: Context) {
      * recorder can timestamp audio exactly. Must copy what it needs and
      * return quickly.
      */
+    /**
+     * Invoked on the audio thread when the loop dies on its own (dead mic,
+     * focus loss) so the UI can turn itself off instead of showing "on"
+     * over a dead changer. Not invoked for intentional stop().
+     */
+    @Volatile
+    var onStoppedUnexpectedly: (() -> Unit)? = null
+
+    @Volatile
+    private var intentionalStop = false
+
     @Volatile
     var audioTap: ((samples: FloatArray, count: Int, samplesBefore: Long) -> Unit)? = null
 
@@ -242,6 +253,7 @@ class VoiceChangerEngine(private val context: Context) {
         totalSamplesProduced = 0L
         activeRecord = record
         activeTrack = track
+        intentionalStop = false
         running = true
         audioThread = thread(name = "voice-changer", priority = Thread.MAX_PRIORITY - 1) {
             runAudioLoop(record, track)
@@ -350,13 +362,21 @@ class VoiceChangerEngine(private val context: Context) {
                 finishClipFileLocked(clipFile)
                 clipFile = null
             }
+            val wasRunning = running
             running = false
+            // Release focus/mode/speaker routing even on unexpected death:
+            // leaking MODE_IN_COMMUNICATION mutes other apps' audio.
+            abandonAudioFocus()
+            if (wasRunning && !intentionalStop) {
+                try { onStoppedUnexpectedly?.invoke() } catch (_: Throwable) {}
+            }
         }
     }
 
     /** Stops live voice changing and releases audio focus/mode. */
-    fun stop() {
+    fun stop(unexpected: Boolean = false) {
         if (!running && audioThread?.isAlive != true) return
+        intentionalStop = !unexpected
         running = false
         // Unblock the thread: a blocking AudioRecord.read / AudioTrack.write
         // does not notice the running flag on its own.
@@ -490,7 +510,7 @@ class VoiceChangerEngine(private val context: Context) {
                         change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
                     ) {
                         Log.w(TAG, "Audio focus lost ($change); stopping voice changer")
-                        stop()
+                        stop(unexpected = true)
                     }
                 }
                 .setAudioAttributes(

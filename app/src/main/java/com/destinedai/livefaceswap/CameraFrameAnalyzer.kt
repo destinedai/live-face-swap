@@ -31,7 +31,8 @@ import java.nio.ByteBuffer
 class CameraFrameAnalyzer(
     private val isFrontCamera: () -> Boolean,
     private val onFrame: (Bitmap) -> Unit,
-    private val onCameraAverageColor: (Int) -> Unit
+    private val onCameraAverageColor: (Int) -> Unit,
+    private val onCameraColourStats: (ColourStats) -> Unit = {}
 ) : ImageAnalysis.Analyzer {
 
     private var sourceBitmap: Bitmap? = null
@@ -137,6 +138,7 @@ class CameraFrameAnalyzer(
             frameCount++
             if (frameCount % COLOUR_SAMPLE_EVERY_FRAMES == 0L) {
                 sampleAverageColor(upright)?.let(onCameraAverageColor)
+                sampleColourStats(upright)?.let(onCameraColourStats)
             }
 
             onFrame(upright)
@@ -229,6 +231,46 @@ class CameraFrameAnalyzer(
         }
         if (count == 0) return null
         return Color.rgb((r / count).toInt(), (g / count).toInt(), (b / count).toInt())
+    }
+
+    /** Mean/std skin colour over the tracked face region (inset). */
+    private fun sampleColourStats(bitmap: Bitmap): ColourStats? {
+        val region = faceRegion ?: return null
+        if (region[2] <= region[0] || region[3] <= region[1]) return null
+        val insetX = (region[2] - region[0]) * 0.30f
+        val insetY = (region[3] - region[1]) * 0.30f
+        val startX = ((region[0] + insetX) * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val endX = ((region[2] - insetX) * bitmap.width).toInt().coerceIn(startX + 1, bitmap.width)
+        val startY = ((region[1] + insetY) * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val endY = ((region[3] - insetY) * bitmap.height).toInt().coerceIn(startY + 1, bitmap.height)
+        var count = 0
+        var sumR = 0.0; var sumG = 0.0; var sumB = 0.0
+        var sqR = 0.0; var sqG = 0.0; var sqB = 0.0
+        var y = startY
+        while (y < endY) {
+            var x = startX
+            while (x < endX) {
+                val pixel = bitmap.getPixel(x, y)
+                val r = Color.red(pixel).toDouble()
+                val g = Color.green(pixel).toDouble()
+                val b = Color.blue(pixel).toDouble()
+                sumR += r; sumG += g; sumB += b
+                sqR += r * r; sqG += g * g; sqB += b * b
+                count++
+                x += maxOf(3, (endX - startX) / 20)
+            }
+            y += maxOf(3, (endY - startY) / 20)
+        }
+        if (count < 8) return null
+        fun meanStd(sum: Double, sq: Double): Pair<Float, Float> {
+            val mean = sum / count
+            val variance = maxOf(0.0, sq / count - mean * mean)
+            return mean.toFloat() to kotlin.math.sqrt(variance).toFloat()
+        }
+        val (mr, sr) = meanStd(sumR, sqR)
+        val (mg, sg) = meanStd(sumG, sqG)
+        val (mb, sb) = meanStd(sumB, sqB)
+        return ColourStats(mr, mg, mb, sr, sg, sb)
     }
 
     companion object {

@@ -7,7 +7,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.os.SystemClock
 import android.util.AttributeSet
@@ -167,6 +170,37 @@ class FaceSwapOverlayView @JvmOverloads constructor(
     private var cameraAvgG = -1f
     private var cameraAvgB = -1f
 
+    // Temporal stabilization (One Euro + deadband): no shaking picture at
+    // rest, no lag/swimming on head shake. See LandmarkStabilizer.
+    private val stabilizer = LandmarkStabilizer(FaceMesh.VERTEX_COUNT)
+    private val occlusion = OcclusionTracker()
+    private val hairSway = HairSway()
+    private var prevCentroidX = -1f
+    private var prevCentroidY = -1f
+    private var headVelX = 0f
+    private var headVelY = 0f
+
+    // Automatic skin-colour transfer statistics (source photo vs live face),
+    // temporally smoothed so tone never flickers or pops.
+    private var sourceStats: ColourStats? = null
+    private var liveStats: ColourStats? = null
+    private val colourTransferSmoothed = FloatArray(6) { if (it % 2 == 0) 1f else 0f }
+
+    // Source hair layer (matted bitmap + normalised anchor rect in photo).
+    private var hairBitmap: Bitmap? = null
+    private var hairAnchor: FloatArray? = null
+    private val hairPaint = Paint().apply { isFilterBitmap = true; isAntiAlias = true }
+    // Last hair transform normalised to analysis frame, for recording.
+    private var hairCentreNormX = 0f
+    private var hairCentreNormY = 0f
+    private var hairWidthNorm = 0f
+    private var hairHeightNorm = 0f
+    private var hairRollSnapshot = 0f
+    private var hairAlphaSnapshot = 0f
+    private val hairMatrix = Matrix()
+    private val shadowPaint = Paint().apply { isAntiAlias = true }
+    private val shadowRect = RectF()
+
     @Volatile
     override var swapEnabled: Boolean = true
         set(value) {
@@ -269,6 +303,12 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         synchronized(stateLock) {
             hasTarget = false
             presence.reset()
+            occlusion.reset()
+            hairSway.reset()
+            prevCentroidX = -1f
+            prevCentroidY = -1f
+            headVelX = 0f
+            headVelY = 0f
             lastCentroidX = -1f
             lastCentroidY = -1f
             synchronized(snapshotLock) { snapshotValid = false }
@@ -321,42 +361,49 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             lastCentroidX = cx
             lastCentroidY = cy
 
+            val dtMs = if (lastTargetMs > 0L) now - lastTargetMs else 33L
             if (!hasTarget || reacquired || jumped) {
                 // (Re)acquisition: snap straight to the face at its new position,
                 // no smoothing drag from wherever it used to be. The presence
                 // ramp blends opacity in over the next few frames.
                 System.arraycopy(landmarks, 0, smoothed, 0, count * 2)
+                stabilizer.reset(landmarks, count)
+                occlusion.reset()
                 hasTarget = true
                 updatePoseEstimate()
                 poseAlpha = targetPoseAlpha
             } else {
-                // Adaptive smoothing: measure how far the face moved, then choose
-                // how much of the new position to take. Still face -> smooth away
-                // jitter. Fast movement -> follow almost immediately.
-                var movement = 0f
-                var moveSamples = 0
+                // Raw jitter magnitude (occlusion signature + diagnostics).
+                var jitter = 0f
+                var jitterSamples = 0
                 var j = 0
                 while (j < count) {
-                    movement += abs(landmarks[j * 2] - smoothed[j * 2]) +
+                    jitter += abs(landmarks[j * 2] - smoothed[j * 2]) +
                         abs(landmarks[j * 2 + 1] - smoothed[j * 2 + 1])
-                    moveSamples++
+                    jitterSamples++
                     j += 8
                 }
-                movement /= max(1, moveSamples)
-                val dtMs = if (lastTargetMs > 0L) now - lastTargetMs else 33L
-                val baseAlpha = (0.45f + movement * 24f).coerceIn(0.45f, 0.90f)
-                val alpha = smoothingAlpha(baseAlpha, dtMs)
-                val expressionAlpha = smoothingAlpha(EXPRESSION_ALPHA, dtMs)
-                for (k in 0 until count) {
-                    // Expression landmarks (lips, eyelids, brows) follow almost
-                    // immediately so opening her mouth or blinking syncs with no
-                    // perceptible delay; the head outline stays steadier.
-                    val a = if (isExpressionLandmark[k]) max(alpha, expressionAlpha) else alpha
-                    smoothed[k * 2] += (landmarks[k * 2] - smoothed[k * 2]) * a
-                    smoothed[k * 2 + 1] += (landmarks[k * 2 + 1] - smoothed[k * 2 + 1]) * a
+                jitter /= max(1, jitterSamples)
+                val occluded = occlusion.onFrame(landmarks, jitter, dtMs)
+                if (!occluded) {
+                    // One Euro stabilization: still face = locked solid (no
+                    // shaking), fast head shake = follows immediately (no
+                    // lag, no floating/swimming behind the head).
+                    stabilizer.stabilize(landmarks, smoothed, count, dtMs, isExpressionLandmark)
+                    updatePoseEstimate()
                 }
-                updatePoseEstimate()
+                // Occluded (hand over face): hold last good pose and fade via
+                // occlusionAlpha instead of painting over the hand.
             }
+            // Head velocity for hair sway (centroid motion per second).
+            if (prevCentroidX >= 0f && dtMs > 0L) {
+                val vx = (cx - prevCentroidX) * 1000f / dtMs
+                val vy = (cy - prevCentroidY) * 1000f / dtMs
+                headVelX += (vx - headVelX) * 0.35f
+                headVelY += (vy - headVelY) * 0.35f
+            }
+            prevCentroidX = cx
+            prevCentroidY = cy
             lastTargetMs = now
             if (fallbackPending) accumulateFallbackTemplate()
             postInvalidate()
@@ -378,10 +425,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         if (abs(span) < 1e-4f) return
         val ratio = (noseX - leftCheekX) / span
         yawAmount = abs((ratio - 0.5f) * 2f).coerceIn(0f, 1f)
+        // Never remove a facial side: even at strong profile the swap stays
+        // present (softened), because the user explicitly requires the full
+        // face at side angles. Only a gentle softening, never a cut.
         targetPoseAlpha = when {
             yawAmount <= FADE_START_YAW -> 1f
-            yawAmount >= FADE_END_YAW -> 0f
-            else -> 1f - (yawAmount - FADE_START_YAW) / (FADE_END_YAW - FADE_START_YAW)
+            yawAmount >= FADE_END_YAW -> PROFILE_MIN_ALPHA
+            else -> 1f - (1f - PROFILE_MIN_ALPHA) *
+                (yawAmount - FADE_START_YAW) / (FADE_END_YAW - FADE_START_YAW)
         }
     }
 
@@ -410,7 +461,62 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         }
     }
 
+    override fun updateLiveColourStats(stats: ColourStats) {
+        synchronized(stateLock) {
+            val prev = liveStats
+            liveStats = if (prev == null) stats else ColourStats(
+                prev.meanR + (stats.meanR - prev.meanR) * 0.12f,
+                prev.meanG + (stats.meanG - prev.meanG) * 0.12f,
+                prev.meanB + (stats.meanB - prev.meanB) * 0.12f,
+                prev.stdR + (stats.stdR - prev.stdR) * 0.12f,
+                prev.stdG + (stats.stdG - prev.stdG) * 0.12f,
+                prev.stdB + (stats.stdB - prev.stdB) * 0.12f
+            )
+            updateColourFilter()
+        }
+    }
+
+    override fun setSourceColourStats(stats: ColourStats?) {
+        synchronized(stateLock) {
+            sourceStats = stats
+            updateColourFilter()
+        }
+    }
+
+    override fun setHairLayer(bitmap: Bitmap?, anchorRect: FloatArray?) {
+        synchronized(stateLock) {
+            hairBitmap = bitmap
+            hairAnchor = anchorRect?.copyOf()
+            hairSway.reset()
+            postInvalidate()
+        }
+    }
+
     private fun updateColourFilter() {
+        val src = sourceStats
+        val live = liveStats
+        if (src != null && live != null) {
+            // Automatic skin-colour match: Reinhard mean/std transfer,
+            // temporally smoothed so tone glides, never flickers.
+            val target = colourTransfer(src, live)
+            for (i in colourTransferSmoothed.indices) {
+                colourTransferSmoothed[i] +=
+                    (target[i] - colourTransferSmoothed[i]) * 0.18f
+            }
+            val t = colourTransferSmoothed
+            colourScaleR = t[0]; colourScaleG = t[2]; colourScaleB = t[4]
+            paint.colorFilter = ColorMatrixColorFilter(
+                ColorMatrix(
+                    floatArrayOf(
+                        t[0], 0f, 0f, 0f, t[1],
+                        0f, t[2], 0f, 0f, t[3],
+                        0f, 0f, t[4], 0f, t[5],
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+            return
+        }
         if (sourceAverageColor == Color.TRANSPARENT || cameraAvgR < 0f) {
             paint.colorFilter = null
             colourScaleR = 1f; colourScaleG = 1f; colourScaleB = 1f
@@ -419,21 +525,21 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         val srcR = max(1f, Color.red(sourceAverageColor).toFloat())
         val srcG = max(1f, Color.green(sourceAverageColor).toFloat())
         val srcB = max(1f, Color.blue(sourceAverageColor).toFloat())
-        // Nudge each channel toward the camera lighting, clamped so skin
-        // tones are matched gently rather than forced.
-        val scaleR = (cameraAvgR / srcR).coerceIn(0.75f, 1.30f)
-        val scaleG = (cameraAvgG / srcG).coerceIn(0.75f, 1.30f)
-        val scaleB = (cameraAvgB / srcB).coerceIn(0.75f, 1.30f)
+        // Fallback mean-only nudge until full statistics arrive.
+        val scaleR = (cameraAvgR / srcR).coerceIn(0.70f, 1.40f)
+        val scaleG = (cameraAvgG / srcG).coerceIn(0.70f, 1.40f)
+        val scaleB = (cameraAvgB / srcB).coerceIn(0.70f, 1.40f)
         colourScaleR = scaleR; colourScaleG = scaleG; colourScaleB = scaleB
-        val matrix = ColorMatrix(
-            floatArrayOf(
-                scaleR, 0f, 0f, 0f, 0f,
-                0f, scaleG, 0f, 0f, 0f,
-                0f, 0f, scaleB, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
+        paint.colorFilter = ColorMatrixColorFilter(
+            ColorMatrix(
+                floatArrayOf(
+                    scaleR, 0f, 0f, 0f, 0f,
+                    0f, scaleG, 0f, 0f, 0f,
+                    0f, 0f, scaleB, 0f, 0f,
+                    0f, 0f, 0f, 1f, 0f
+                )
             )
         )
-        paint.colorFilter = ColorMatrixColorFilter(matrix)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -509,8 +615,8 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             // oval so the feather covers the join. As the head turns, the
             // boundary insets from the silhouette and the feather widens, so
             // there is never a hard mask edge against the side of the head.
-            val expansion = OVAL_EXPANSION - yawAmount * 0.09f
-            val featherStart = FEATHER_START - yawAmount * 0.14f
+            val expansion = OVAL_EXPANSION - yawAmount * 0.04f
+            val featherStart = FEATHER_START - yawAmount * 0.06f
 
             for (i in 0 until FaceMesh.VERTEX_COUNT) {
                 var x = smoothed[i * 2] * imageWidth * scale + offsetX
@@ -535,7 +641,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     ratio >= 1f -> 0f
                     else -> (1f - ratio) / (1f - featherStart)
                 }
-                val alpha = (feather * poseAlpha * presenceAlpha * 255f).toInt().coerceIn(0, 255)
+                val alpha = (feather * poseAlpha * presenceAlpha * occlusion.occlusionAlpha * 255f).toInt().coerceIn(0, 255)
                 vertexColors[i] = Color.argb(alpha, 255, 255, 255)
             }
 
@@ -557,11 +663,24 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             }
             val globalFlip = meshOrientationFlipped(sourceTriangleArea, targetTriangleArea)
             val mouthOpen = mouthOpenness(smoothed, imageWidth, imageHeight) > MOUTH_OPEN_RATIO
+            // Expected target area scale: (target oval width / source oval
+            // width)^2, so fold/stretch decisions compare like-for-like.
+            var srcMinX = Float.MAX_VALUE; var srcMaxX = -Float.MAX_VALUE
+            for (index in FaceMesh.FACE_OVAL) {
+                srcMinX = min(srcMinX, texCoords[index * 2])
+                srcMaxX = max(srcMaxX, texCoords[index * 2])
+            }
+            val srcOvalWidth = max(1f, srcMaxX - srcMinX)
+            val areaScale = (ovalRx * 2f / srcOvalWidth).let { it * it }
             activeIndexCount = 0
             for (t in sourceTriangleArea.indices) {
                 if (isMouthInteriorTriangle[t]) continue
                 if (mouthOpen && mouthBoundaryVertexCount[t] >= 2) continue
-                if (!triangleShouldDraw(sourceTriangleArea[t], targetTriangleArea[t], globalFlip)) continue
+                if (!triangleShouldDrawV2(
+                        sourceTriangleArea[t], targetTriangleArea[t], globalFlip,
+                        kotlin.math.abs(sourceTriangleArea[t]) * areaScale
+                    )
+                ) continue
                 activeIndices[activeIndexCount++] = FaceMesh.TRIANGLES[t * 3].toShort()
                 activeIndices[activeIndexCount++] = FaceMesh.TRIANGLES[t * 3 + 1].toShort()
                 activeIndices[activeIndexCount++] = FaceMesh.TRIANGLES[t * 3 + 2].toShort()
@@ -587,17 +706,108 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 snapshotTimeMs = SystemClock.uptimeMillis()
             }
 
-            canvas.drawVertices(
-                Canvas.VertexMode.TRIANGLES,
-                FaceMesh.VERTEX_COUNT,
-                vertices, 0,
-                texCoords, 0,
-                vertexColors, 0,
-                activeIndices, 0,
-                activeIndexCount,
-                paint
-            )
+            // Contact shading: soft shadow under the jaw/oval so the swapped
+            // face sits ON the head instead of floating over it.
+            drawContactShadow(canvas, centroidX, centroidY, ovalRx, ovalRy,
+                poseAlpha * presenceAlpha * occlusion.occlusionAlpha)
+            // Hair layer behind/above the mesh, anchored to the head with
+            // spring sway — alive, never static.
+            drawHairLayer(canvas, scale, offsetX, offsetY, drawDt,
+                poseAlpha * presenceAlpha * occlusion.occlusionAlpha)
+
+            // Chunked drawVertices: several smaller indexed draws instead of
+            // one 898-triangle call. Some GPU tile rasterizers clip/corrupt
+            // a single large indexed vertex draw (phone proof: hard
+            // half-face seam); chunking keeps every region rasterized.
+            val chunkIndices = (activeIndexCount / DRAW_CHUNKS).let {
+                max(3, it - it % 3)
+            }
+            var indexOffset = 0
+            while (indexOffset < activeIndexCount) {
+                val count = min(chunkIndices, activeIndexCount - indexOffset)
+                canvas.drawVertices(
+                    Canvas.VertexMode.TRIANGLES,
+                    FaceMesh.VERTEX_COUNT,
+                    vertices, 0,
+                    texCoords, 0,
+                    vertexColors, 0,
+                    activeIndices, indexOffset,
+                    count,
+                    paint
+                )
+                indexOffset += count
+            }
         }
+    }
+
+    private fun drawContactShadow(
+        canvas: Canvas, cx: Float, cy: Float, rx: Float, ry: Float, alpha: Float
+    ) {
+        if (alpha <= 0.01f) return
+        val shadowCy = cy + ry * 0.16f
+        shadowRect.set(cx - rx * 1.04f, shadowCy - ry * 1.02f, cx + rx * 1.04f, shadowCy + ry * 1.02f)
+        shadowPaint.shader = RadialGradient(
+            cx, shadowCy, max(rx, ry) * 1.05f,
+            Color.argb((52f * alpha).toInt().coerceIn(0, 255), 20, 12, 8),
+            Color.TRANSPARENT,
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawOval(shadowRect, shadowPaint)
+        shadowPaint.shader = null
+    }
+
+    /**
+     * Draws the source hair matte anchored to the live head: forehead/temple
+     * landmarks set position, eye-line sets roll, face width sets scale, and
+     * a spring adds lag/sway from head velocity so hair shakes alive.
+     */
+    private fun drawHairLayer(
+        canvas: Canvas, scale: Float, offsetX: Float, offsetY: Float,
+        dtMs: Long, alpha: Float
+    ) {
+        val hair = hairBitmap ?: return
+        val anchor = hairAnchor ?: return
+        if (alpha <= 0.01f || hair.isRecycled) return
+        fun vx(index: Int) = smoothed[index * 2] * imageWidth * scale + offsetX
+        fun vy(index: Int) = smoothed[index * 2 + 1] * imageHeight * scale + offsetY
+        val leftTempleX = vx(234); val leftTempleY = vy(234)
+        val rightTempleX = vx(454); val rightTempleY = vy(454)
+        val foreheadX = vx(10); val foreheadY = vy(10)
+        val chinY = vy(152)
+        val faceWidth = max(1f, hypot(rightTempleX - leftTempleX, rightTempleY - leftTempleY))
+        val faceHeight = max(1f, chinY - foreheadY)
+        val rollDeg = Math.toDegrees(
+            kotlin.math.atan2(
+                (rightTempleY - leftTempleY).toDouble(),
+                (rightTempleX - leftTempleX).toDouble()
+            )
+        ).toFloat()
+        hairSway.update(headVelX, headVelY, rollDeg, dtMs)
+        // Anchor rect is in normalised photo coords; its width relative to
+        // the source face width tells us how wide hair is vs the face.
+        val hairWidthPx = faceWidth * (anchor[2] / SOURCE_FACE_WIDTH_FRAC)
+            .coerceIn(0.9f, 2.6f)
+        val hairHeightPx = hairWidthPx * hair.height / max(1, hair.width)
+        val centreX = foreheadX + hairSway.offsetX * faceWidth
+        // Hair sits above the forehead, overlapping the top of the oval so
+        // there is no gap; sway adds vertical lag.
+        val centreY = foreheadY - hairHeightPx * 0.30f +
+            hairSway.offsetY * faceHeight
+        hairMatrix.reset()
+        hairMatrix.postScale(
+            hairWidthPx / max(1, hair.width),
+            hairHeightPx / max(1, hair.height)
+        )
+        hairMatrix.postTranslate(centreX - hairWidthPx / 2f, centreY - hairHeightPx / 2f)
+        hairMatrix.postRotate(hairSway.rollDeg, centreX, centreY)
+        hairPaint.alpha = (235f * alpha).toInt().coerceIn(0, 255)
+        canvas.drawBitmap(hair, hairMatrix, hairPaint)
+        hairCentreNormX = (centreX - offsetX) / (imageWidth * scale)
+        hairCentreNormY = (centreY - offsetY) / (imageHeight * scale)
+        hairWidthNorm = hairWidthPx / (imageWidth * scale)
+        hairHeightNorm = hairHeightPx / (imageHeight * scale)
+        hairRollSnapshot = hairSway.rollDeg
+        hairAlphaSnapshot = alpha
     }
 
     /**
@@ -630,7 +840,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     indices = snapshotIndices.copyOf(snapshotIndexCount),
                     colourScaleR = colourScaleR,
                     colourScaleG = colourScaleG,
-                    colourScaleB = colourScaleB
+                    colourScaleB = colourScaleB,
+                    hairBitmap = hairBitmap,
+                    hairCentreX = hairCentreNormX,
+                    hairCentreY = hairCentreNormY,
+                    hairWidth = hairWidthNorm,
+                    hairHeight = hairHeightNorm,
+                    hairRollDeg = hairRollSnapshot,
+                    hairAlpha = hairAlphaSnapshot
                 )
             }
         }
@@ -638,18 +855,22 @@ class FaceSwapOverlayView @JvmOverloads constructor(
 
     companion object {
         private const val FALLBACK_TEMPLATE_FRAMES = 12
+        private const val DRAW_CHUNKS = 8
+        /** Assumed source face width fraction of photo for hair scaling. */
+        private const val SOURCE_FACE_WIDTH_FRAC = 0.52f
         private const val SNAPSHOT_MAX_AGE_MS = 200L
         private const val WATCHDOG_REDRAW_MS = 260L
         private const val MOUTH_OPEN_RATIO = 0.16f
-        private const val OVAL_EXPANSION = 1.05f
-        private const val FEATHER_START = 0.90f
+        private const val OVAL_EXPANSION = 1.07f
+        private const val FEATHER_START = 0.84f
 
         /** Expression landmarks take at least this much of each new frame. */
         private const val EXPRESSION_ALPHA = 0.90f
 
         /** Yaw proxy (0 frontal … 1 profile) where the graceful fade runs. */
-        private const val FADE_START_YAW = 0.52f
-        private const val FADE_END_YAW = 0.88f
+        private const val FADE_START_YAW = 0.78f
+        private const val FADE_END_YAW = 1.0f
+        private const val PROFILE_MIN_ALPHA = 0.55f
 
         /** Inner-lip ring: triangles inside it are left unmeshed (see above). */
         private val INNER_LIP_LANDMARKS: Set<Int> = setOf(
@@ -689,5 +910,12 @@ data class MeshSnapshot(
     val indices: ShortArray,
     val colourScaleR: Float,
     val colourScaleG: Float,
-    val colourScaleB: Float
+    val colourScaleB: Float,
+    val hairBitmap: Bitmap? = null,
+    val hairCentreX: Float = 0f,
+    val hairCentreY: Float = 0f,
+    val hairWidth: Float = 0f,
+    val hairHeight: Float = 0f,
+    val hairRollDeg: Float = 0f,
+    val hairAlpha: Float = 0f
 )

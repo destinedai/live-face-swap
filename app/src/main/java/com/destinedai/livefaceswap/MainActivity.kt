@@ -47,7 +47,6 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
-import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -235,6 +234,19 @@ class MainActivity : ComponentActivity() {
         pitchSlider = findViewById(R.id.pitchSlider)
         toneSlider = findViewById(R.id.toneSlider)
         voiceEngine = VoiceChangerEngine(this)
+        voiceEngine.onStoppedUnexpectedly = {
+            runOnUiThread {
+                // Dead audio loop: UI must not stay "on" over silence.
+                if (voiceEnabled) {
+                    voiceEnabled = false
+                    suppressSwitchEvents = true
+                    voiceSwitch.isChecked = false
+                    suppressSwitchEvents = false
+                    recordVoiceButton.text = getString(R.string.voice_record)
+                    Toast.makeText(this, R.string.voice_start_failed, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
         videoRecorder = VideoRecorder(this) { overlayView.meshSnapshot() }
         recordingTimer = findViewById(R.id.recordingTimer)
         lastCaptureThumbnail = findViewById(R.id.lastCaptureThumbnail)
@@ -459,7 +471,7 @@ class MainActivity : ComponentActivity() {
                         selectVoicePreset(preset)
                         // Choosing a tone means she wants to hear it: turn
                         // the changer on if it was off.
-                        if (!voiceEnabled) setVoiceEnabled(true)
+                        if (!voiceEnabled || !voiceEngine.isRunning) setVoiceEnabled(true)
                     }
                 }
                 voicePresetButtons.add(chip)
@@ -554,7 +566,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVoiceChanger() {
-        voiceEngine.applyPreset(selectedVoicePreset)
+        // Honour custom slider settings dragged while voice was off:
+        // unconditionally applying the preset here made sliders show
+        // custom values while the sound was the preset.
+        if (voiceCustomActive) {
+            voiceEngine.applyCustom(
+                pitchSlider.progress / 10.0 - 8.0,
+                0.80 + toneSlider.progress / 100.0 * 0.45,
+                selectedVoicePreset.brightness, selectedVoicePreset.tremorDepth
+            )
+        } else {
+            voiceEngine.applyPreset(selectedVoicePreset)
+        }
         if (voiceEngine.start()) {
             voiceEnabled = true
             suppressSwitchEvents = true
@@ -921,6 +944,11 @@ class MainActivity : ComponentActivity() {
                                     if (bindGeneration == cameraGeneration && swapEngine.hasSource) {
                                         swapEngine.updateCameraAverageColor(color)
                                     }
+                                },
+                                onCameraColourStats = { stats ->
+                                    if (bindGeneration == cameraGeneration && swapEngine.hasSource) {
+                                        swapEngine.updateLiveColourStats(stats)
+                                    }
                                 }
                             )
                         frameAnalyzer = analyzer
@@ -932,22 +960,12 @@ class MainActivity : ComponentActivity() {
                     .build()
 
                 provider.unbindAll()
-                // Bind through a ViewPort when the preview is laid out so
-                // preview and analysis share the exact crop rectangle;
-                // otherwise a fallback aspect mismatch offsets the mesh
-                // from the face. Without a viewport, the shared 4:3
-                // selectors still apply.
-                val viewPort = previewView.viewPort
-                camera = if (viewPort != null) {
-                    val group = UseCaseGroup.Builder()
-                        .addUseCase(preview)
-                        .addUseCase(analysis)
-                        .setViewPort(viewPort)
-                        .build()
-                    provider.bindToLifecycle(this, selector, group)
-                } else {
-                    provider.bindToLifecycle(this, selector, preview, analysis)
-                }
+                // No ViewPort: preview and analysis share the 4:3 aspect
+                // and the overlay maps landmarks with the same FILL_CENTER
+                // maths as PreviewView. A ViewPort crop on top of the
+                // analyzer cropRect double-crops on some devices and
+                // compresses the mesh to half the face width (phone proof).
+                camera = provider.bindToLifecycle(this, selector, preview, analysis)
                 cameraStarted = true
                 // Real zoom range of THIS camera (front often caps lower
                 // than back): clamp the desired ratio honestly, apply it,
@@ -1053,8 +1071,14 @@ class MainActivity : ComponentActivity() {
         sourceBitmap = bitmap
         if (landmarks != null) {
             swapEngine.setSource(bitmap, landmarks, averageColor)
+            swapEngine.setSourceColourStats(faceColourStats(bitmap, landmarks))
+            val hair = buildHairLayer(bitmap, landmarks)
+            swapEngine.setHairLayer(hair?.first, hair?.second)
+            hair?.first?.let { retiredSourceBitmaps.add(it) }
         } else {
             swapEngine.setSourceFallback(bitmap, averageColor)
+            swapEngine.setSourceColourStats(null)
+            swapEngine.setHairLayer(null, null)
         }
         setSwapEnabled(true)
         faceLockedAnnounced = false
@@ -1066,6 +1090,134 @@ class MainActivity : ComponentActivity() {
         } else {
             updateStatus()
         }
+    }
+
+    /** Mean/std skin colour sampled around the photo's landmarks. */
+    private fun faceColourStats(bitmap: Bitmap, landmarks: FloatArray): ColourStats? {
+        var count = 0
+        var sumR = 0.0; var sumG = 0.0; var sumB = 0.0
+        var sqR = 0.0; var sqG = 0.0; var sqB = 0.0
+        var i = 0
+        while (i < landmarks.size / 2) {
+            val x = (landmarks[i * 2] * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+            val y = (landmarks[i * 2 + 1] * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+            val pixel = bitmap.getPixel(x, y)
+            val r = Color.red(pixel).toDouble()
+            val g = Color.green(pixel).toDouble()
+            val b = Color.blue(pixel).toDouble()
+            sumR += r; sumG += g; sumB += b
+            sqR += r * r; sqG += g * g; sqB += b * b
+            count++
+            i += 3
+        }
+        if (count < 8) return null
+        fun meanStd(sum: Double, sq: Double): Pair<Float, Float> {
+            val mean = sum / count
+            val variance = maxOf(0.0, sq / count - mean * mean)
+            return mean.toFloat() to kotlin.math.sqrt(variance).toFloat()
+        }
+        val (mr, sr) = meanStd(sumR, sqR)
+        val (mg, sg) = meanStd(sumG, sqG)
+        val (mb, sb) = meanStd(sumB, sqB)
+        return ColourStats(mr, mg, mb, sr, sg, sb)
+    }
+
+    /**
+     * Builds a matted hair layer from the source photo. Heuristic matte:
+     * region above/around the face oval, alpha from colour distance to the
+     * background sampled at the region corners, feathered, face interior
+     * excluded. Honest limit: this is not neural hair segmentation — busy
+     * backgrounds similar to hair colour can leak; the feather + sway keep
+     * it looking alive rather than a hard cut-out.
+     * Returns (hairBitmap, anchorRectNormalised) or null.
+     */
+    private fun buildHairLayer(
+        bitmap: Bitmap,
+        landmarks: FloatArray
+    ): Pair<Bitmap, FloatArray>? {
+        if (landmarks.size < 455 * 2) return null
+        var minX = 1f; var maxX = 0f; var minY = 1f; var maxY = 0f
+        for (index in FaceMesh.FACE_OVAL) {
+            minX = minOf(minX, landmarks[index * 2])
+            maxX = maxOf(maxX, landmarks[index * 2])
+            minY = minOf(minY, landmarks[index * 2 + 1])
+            maxY = maxOf(maxY, landmarks[index * 2 + 1])
+        }
+        val faceW = maxX - minX
+        val faceH = maxY - minY
+        if (faceW <= 0.05f || faceH <= 0.05f) return null
+        val foreheadY = landmarks[10 * 2 + 1]
+        val centreX = (minX + maxX) / 2f
+        val left = (minX - faceW * 0.34f).coerceIn(0f, 1f)
+        val right = (maxX + faceW * 0.34f).coerceIn(0f, 1f)
+        val top = (foreheadY - faceH * 0.72f).coerceIn(0f, 1f)
+        val bottom = (foreheadY + faceH * 0.62f).coerceIn(0f, 1f)
+        if (right - left < 0.1f || bottom - top < 0.1f) return null
+        val srcLeft = (left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+        val srcTop = (top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+        val srcW = ((right - left) * bitmap.width).toInt()
+            .coerceIn(1, bitmap.width - srcLeft)
+        val srcH = ((bottom - top) * bitmap.height).toInt()
+            .coerceIn(1, bitmap.height - srcTop)
+        // Background colour from the anchor region's top corners.
+        fun cornerAvg(cx: Int, cy: Int): Triple<Float, Float, Float> {
+            var r = 0f; var g = 0f; var b = 0f; var n = 0
+            for (dy in 0 until 6) for (dx in 0 until 6) {
+                val x = (cx + dx).coerceIn(0, bitmap.width - 1)
+                val y = (cy + dy).coerceIn(0, bitmap.height - 1)
+                val pixel = bitmap.getPixel(x, y)
+                r += Color.red(pixel); g += Color.green(pixel); b += Color.blue(pixel); n++
+            }
+            return Triple(r / n, g / n, b / n)
+        }
+        val bg1 = cornerAvg(srcLeft, srcTop)
+        val bg2 = cornerAvg(srcLeft + srcW - 6, srcTop)
+        val bgR = (bg1.first + bg2.first) / 2f
+        val bgG = (bg1.second + bg2.second) / 2f
+        val bgB = (bg1.third + bg2.third) / 2f
+        val outW = minOf(srcW, 512)
+        val outH = maxOf(1, srcH * outW / srcW)
+        val pixels = IntArray(outW * outH)
+        var kept = 0
+        for (oy in 0 until outH) {
+            val normY = top + (oy.toFloat() / outH) * (bottom - top)
+            for (ox in 0 until outW) {
+                val normX = left + (ox.toFloat() / outW) * (right - left)
+                val sx = (normX * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
+                val sy = (normY * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
+                val pixel = bitmap.getPixel(sx, sy)
+                val dr = Color.red(pixel) - bgR
+                val dg = Color.green(pixel) - bgG
+                val db = Color.blue(pixel) - bgB
+                val dist = kotlin.math.sqrt(dr * dr + dg * dg + db * db)
+                var alpha = ((dist - 26f) / 52f).coerceIn(0f, 1f)
+                // Exclude face interior: below the forehead line and inside
+                // the oval width, fade out; side hair may fall lower.
+                val sideDistance = kotlin.math.abs(normX - centreX) / faceW
+                val belowForehead = (normY - foreheadY) / faceH
+                val interiorFade = when {
+                    belowForehead <= 0.04f -> 1f
+                    sideDistance > 0.46f ->
+                        (1f - (belowForehead - 0.04f) / 0.85f).coerceIn(0f, 1f)
+                    else -> (1f - (belowForehead - 0.04f) / 0.16f).coerceIn(0f, 1f)
+                }
+                alpha *= interiorFade
+                // Feather anchor edges.
+                val edgeX = minOf(ox, outW - 1 - ox).toFloat() / maxOf(1f, outW * 0.06f)
+                val edgeY = minOf(oy, outH - 1 - oy).toFloat() / maxOf(1f, outH * 0.06f)
+                alpha *= minOf(1f, edgeX, edgeY).coerceIn(0f, 1f)
+                val a = (alpha * 255f).toInt().coerceIn(0, 255)
+                if (a > 24) kept++
+                pixels[oy * outW + ox] = Color.argb(
+                    a, Color.red(pixel), Color.green(pixel), Color.blue(pixel)
+                )
+            }
+        }
+        // Too little hair found (bald/very short/cropped): no layer rather
+        // than a background blob floating over the head.
+        if (kept < outW * outH / 40) return null
+        val hair = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+        return hair to floatArrayOf(left, top, right - left, bottom - top)
     }
 
     /** Average colour inside a normalised rectangle of the photo. */

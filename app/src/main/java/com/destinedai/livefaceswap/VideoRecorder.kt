@@ -608,6 +608,16 @@ class VideoRecorder(
         private val cameraTexture: Int
         private var sourceTexture: Int = 0
         private var sourceBitmapIdentity: Bitmap? = null
+        private var hairTexture: Int = 0
+        private var hairBitmapIdentity: Bitmap? = null
+        private val hairPositions: FloatBuffer =
+            ByteBuffer.allocateDirect(4 * 2 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        private val hairTexCoords: FloatBuffer =
+            ByteBuffer.allocateDirect(4 * 2 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        private val hairAlphas: FloatBuffer =
+            ByteBuffer.allocateDirect(4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        private val hairIndices: ShortBuffer =
+            ByteBuffer.allocateDirect(6 * 2).order(ByteOrder.nativeOrder()).asShortBuffer()
         private var cameraTextureWidth = 0
         private var cameraTextureHeight = 0
 
@@ -728,6 +738,62 @@ class VideoRecorder(
 
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            // Hair layer under the mesh, same transform as on screen.
+            val hair = mesh.hairBitmap
+            if (hair != null && !hair.isRecycled && mesh.hairAlpha > 0.01f &&
+                mesh.hairWidth > 0f && mesh.hairHeight > 0f
+            ) {
+                if (hair !== hairBitmapIdentity) {
+                    if (hairTexture == 0) {
+                        val textures = IntArray(1)
+                        GLES20.glGenTextures(1, textures, 0)
+                        hairTexture = textures[0]
+                        setupTexture(hairTexture)
+                    }
+                    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, hairTexture)
+                    GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, hair, 0)
+                    hairBitmapIdentity = hair
+                }
+                val cx = (mesh.hairCentreX - crop[0]) / crop[2]
+                val cy = (mesh.hairCentreY - crop[1]) / crop[3]
+                val hw = mesh.hairWidth / crop[2] / 2f
+                val hh = mesh.hairHeight / crop[3] / 2f
+                val roll = Math.toRadians(mesh.hairRollDeg.toDouble())
+                val cosR = kotlin.math.cos(roll).toFloat()
+                val sinR = kotlin.math.sin(roll).toFloat()
+                hairPositions.clear()
+                for ((dx, dy) in listOf(-hw to -hh, hw to -hh, -hw to hh, hw to hh)) {
+                    val rx = cx + dx * cosR - dy * sinR
+                    val ry = cy + dx * sinR + dy * cosR
+                    hairPositions.put(rx * 2f - 1f)
+                    hairPositions.put(1f - ry * 2f)
+                }
+                hairPositions.flip()
+                hairTexCoords.clear()
+                hairTexCoords.put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f))
+                hairTexCoords.flip()
+                hairAlphas.clear()
+                repeat(4) { hairAlphas.put(mesh.hairAlpha) }
+                hairAlphas.flip()
+                hairIndices.clear()
+                hairIndices.put(shortArrayOf(0, 1, 2, 1, 3, 2))
+                hairIndices.flip()
+                GLES20.glUseProgram(meshProgram)
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, hairTexture)
+                bindAttrib(meshProgram, "aPosition", hairPositions, 2)
+                bindAttrib(meshProgram, "aTexCoord", hairTexCoords, 2)
+                bindAttrib(meshProgram, "aAlpha", hairAlphas, 1)
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(meshProgram, "uTexture"), 0)
+                GLES20.glUniform3f(
+                    GLES20.glGetUniformLocation(meshProgram, "uColourScale"),
+                    1f, 1f, 1f
+                )
+                GLES20.glDrawElements(
+                    GLES20.GL_TRIANGLES, 6, GLES20.GL_UNSIGNED_SHORT, hairIndices
+                )
+                unbindAttribs(meshProgram, "aPosition", "aTexCoord", "aAlpha")
+            }
             GLES20.glUseProgram(meshProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, sourceTexture)
@@ -750,8 +816,8 @@ class VideoRecorder(
         fun release() {
             GLES20.glDeleteProgram(quadProgram)
             GLES20.glDeleteProgram(meshProgram)
-            val textures = intArrayOf(cameraTexture, sourceTexture)
-            GLES20.glDeleteTextures(2, textures, 0)
+            val textures = intArrayOf(cameraTexture, sourceTexture, hairTexture)
+            GLES20.glDeleteTextures(3, textures, 0)
         }
 
         private fun setupTexture(texture: Int) {

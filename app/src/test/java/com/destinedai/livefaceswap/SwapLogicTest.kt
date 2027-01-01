@@ -147,3 +147,110 @@ class SwapLogicTest {
         assertEquals(0f, landmarkBboxArea(FloatArray(0)), 0f)
     }
 }
+
+class StabilizationAndColourTest {
+
+    @Test
+    fun `culling v2 never removes a facial side at yaw`() {
+        // Frontal mirrored: full survival both signs of source winding.
+        for (src in floatArrayOf(120f, -120f, 8f, -8f)) {
+            assertTrue(triangleShouldDrawV2(src, -src, globalFlip = true, expectedTargetArea = kotlin.math.abs(src)))
+        }
+        // Turning side compresses and small triangles flip: kept.
+        assertTrue(triangleShouldDrawV2(-120f, 18f, globalFlip = true, expectedTargetArea = 120f))
+        assertTrue(triangleShouldDrawV2(120f, -18f, globalFlip = true, expectedTargetArea = 120f))
+        // Large fold: culled. Extreme stretch sliver: culled. Degenerate: culled.
+        assertFalse(triangleShouldDrawV2(-120f, -100f, globalFlip = true, expectedTargetArea = 120f))
+        assertFalse(triangleShouldDrawV2(-20f, 400f, globalFlip = true, expectedTargetArea = 20f))
+        assertFalse(triangleShouldDrawV2(-120f, 0.01f, globalFlip = true, expectedTargetArea = 120f))
+    }
+
+    @Test
+    fun `one euro filter kills rest jitter and tracks steps fast`() {
+        val filter = OneEuroFilter()
+        filter.reset(0.5f)
+        var out = 0.5f
+        // Alternating +-0.004 jitter at 30fps for 2 seconds.
+        repeat(60) { i ->
+            out = filter.filter(if (i % 2 == 0) 0.504f else 0.496f, 33L)
+        }
+        assertTrue("rest jitter attenuated: $out", kotlin.math.abs(out - 0.5f) < 0.0012f)
+        // Step to 0.7: reaches 90% within ~250ms (no swimming lag).
+        var frames = 0
+        while (out < 0.68f && frames < 30) {
+            out = filter.filter(0.7f, 33L)
+            frames++
+        }
+        assertTrue("step tracked in $frames frames", frames <= 9)
+    }
+
+    @Test
+    fun `stabilizer deadband holds still face perfectly still`() {
+        val stabilizer = LandmarkStabilizer(4)
+        val base = FloatArray(8) { 0.5f }
+        val out = base.copyOf()
+        stabilizer.reset(base, 4)
+        val expr = BooleanArray(4)
+        repeat(30) { i ->
+            val noisy = FloatArray(8) { 0.5f + if ((it + i) % 2 == 0) 0.0004f else -0.0004f }
+            stabilizer.stabilize(noisy, out, 4, 33L, expr)
+        }
+        for (v in out) assertTrue(kotlin.math.abs(v - 0.5f) < 0.0006f)
+    }
+
+    @Test
+    fun `colour transfer matches live skin statistics`() {
+        val source = ColourStats(190f, 150f, 120f, 30f, 26f, 22f)
+        val live = ColourStats(120f, 88f, 66f, 24f, 20f, 17f)
+        val t = colourTransfer(source, live, strength = 1f)
+        // Applying scale/offset to source mean lands on live mean.
+        assertEquals(live.meanR.toDouble(), (source.meanR * t[0] + t[1]).toDouble(), 1.5)
+        assertEquals(live.meanG.toDouble(), (source.meanG * t[2] + t[3]).toDouble(), 1.5)
+        assertEquals(live.meanB.toDouble(), (source.meanB * t[4] + t[5]).toDouble(), 1.5)
+        // Scales stay sane (identity preserved, no blowout).
+        for (i in intArrayOf(0, 2, 4)) assertTrue(t[i] in 0.55f..1.8f)
+    }
+
+    @Test
+    fun `occlusion tracker fades on hand signature and recovers`() {
+        val tracker = OcclusionTracker()
+        fun face(cx: Float, cy: Float, w: Float): FloatArray {
+            val lm = FloatArray(468 * 2)
+            for (i in 0 until 468) {
+                lm[i * 2] = cx + (i % 24 - 12) / 24f * w
+                lm[i * 2 + 1] = cy + (i / 24 - 10) / 20f * w * 1.3f
+            }
+            return lm
+        }
+        // Clean tracking, gentle motion: no occlusion.
+        repeat(10) { i ->
+            assertFalse(tracker.onFrame(face(0.5f + i * 0.002f, 0.5f, 0.5f), 0.002f, 33L))
+        }
+        assertTrue(tracker.occlusionAlpha > 0.95f)
+        // Hand covers face: bbox collapses + jitter spikes.
+        var occluded = false
+        repeat(6) {
+            occluded = tracker.onFrame(face(0.52f, 0.52f, 0.28f), 0.03f, 33L) || occluded
+        }
+        assertTrue("hand signature occludes", occluded)
+        assertTrue("alpha faded ${tracker.occlusionAlpha}", tracker.occlusionAlpha < 0.8f)
+        // Hand removed: clean frames recover alpha toward 1.
+        repeat(30) { tracker.onFrame(face(0.5f, 0.5f, 0.5f), 0.002f, 33L) }
+        assertTrue("recovered ${tracker.occlusionAlpha}", tracker.occlusionAlpha > 0.9f)
+    }
+
+    @Test
+    fun `hair sway lags head motion and settles`() {
+        val sway = HairSway()
+        // Head shakes right fast: hair offsets left (lag), bounded.
+        repeat(10) { sway.update(headVelX = 1.2f, headVelY = 0f, headRollDeg = 0f, dtMs = 33L) }
+        assertTrue("hair lags opposite motion: ${sway.offsetX}", sway.offsetX < -0.005f)
+        assertTrue(kotlin.math.abs(sway.offsetX) < 0.09f)
+        // Head stops: spring settles back near zero (not static offset).
+        repeat(90) { sway.update(0f, 0f, 0f, 33L) }
+        assertTrue("settled ${sway.offsetX}", kotlin.math.abs(sway.offsetX) < 0.004f)
+        // Roll follows head roll with lag.
+        repeat(20) { sway.update(0f, 0f, headRollDeg = 18f, dtMs = 33L) }
+        assertTrue("roll follows ${sway.rollDeg}", sway.rollDeg > 6f)
+    }
+}

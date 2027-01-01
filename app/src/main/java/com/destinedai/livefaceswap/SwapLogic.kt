@@ -248,3 +248,304 @@ fun landmarkBboxArea(landmarks: FloatArray): Float {
     }
     return max(0f, maxX - minX) * max(0f, maxY - minY)
 }
+
+/**
+ * Triangle survival v2 — never remove a facial side.
+ *
+ * The v1 rule culled every triangle whose winding flipped relative to the
+ * frame orientation. At yaw, the turning side's triangles legitimately
+ * compress and some flip while still covering visible skin; culling them
+ * eats that side of the face (phone proof: half-face / side removal).
+ * v2 keeps a flipped triangle unless it is a *large* fold (target area a
+ * substantial fraction of the area expected from the source at the current
+ * face scale), and culls only true slivers: near-degenerate targets and
+ * extreme-stretch triangles (the striped jaw artifacts), whose texture is
+ * smeared beyond recognition.
+ *
+ * [expectedTargetArea] is |sourceArea| scaled by (target face width /
+ * source face width)^2, so areas compare like-for-like across photo/view
+ * pixel spaces. Sign of [sourceArea]/[targetArea] encodes winding.
+ */
+fun triangleShouldDrawV2(
+    sourceArea: Float,
+    targetArea: Float,
+    globalFlip: Boolean,
+    expectedTargetArea: Float
+): Boolean {
+    val expected = kotlin.math.abs(expectedTargetArea)
+    if (expected < 1e-3f) return kotlin.math.abs(targetArea) >= 0.25f
+    val targetAbs = kotlin.math.abs(targetArea)
+    // Degenerate sliver: no visible skin, only flicker.
+    if (targetAbs < expected * 0.002f) return false
+    // Extreme stretch: texture smeared into stripes (jaw-edge artifacts).
+    if (targetAbs > expected * 7f) return false
+    val expectedSign = if (globalFlip) -sourceArea else sourceArea
+    val folded = targetArea * expectedSign < 0f
+    // Keep small folds (turning-side compression); cull only large folds
+    // that would paint mirrored texture over visible skin.
+    if (folded && targetAbs > expected * 0.35f) return false
+    return true
+}
+
+/**
+ * One Euro filter (Casiez et al.) for landmark stabilization: heavy
+ * smoothing at rest (kills shaking/jitter), light smoothing in fast motion
+ * (no lag, no swimming, head shake stays glued). [minCutoffHz] sets rest
+ * smoothing, [beta] how quickly motion opens the filter, [dCutoffHz]
+ * smooths the velocity estimate. Pure and unit-tested: jitter attenuation
+ * at rest and step-response lag are asserted numerically.
+ */
+class OneEuroFilter(
+    private val minCutoffHz: Float = 1.4f,
+    private val beta: Float = 1.6f,
+    private val dCutoffHz: Float = 1.0f
+) {
+    private var xHat = 0f
+    private var dxHat = 0f
+    private var prevRaw = 0f
+    private var initialized = false
+
+    fun reset(value: Float) {
+        xHat = value
+        prevRaw = value
+        dxHat = 0f
+        initialized = true
+    }
+
+    fun filter(raw: Float, dtMs: Long): Float {
+        if (!initialized) {
+            reset(raw)
+            return raw
+        }
+        val dt = (dtMs.coerceIn(1L, 250L)) / 1000f
+        val dx = (raw - prevRaw) / dt
+        prevRaw = raw
+        val aD = alpha(dCutoffHz, dt)
+        dxHat += aD * (dx - dxHat)
+        val cutoff = minCutoffHz + beta * kotlin.math.abs(dxHat)
+        val a = alpha(cutoff, dt)
+        xHat += a * (raw - xHat)
+        return xHat
+    }
+
+    val value: Float get() = xHat
+    val velocity: Float get() = dxHat
+
+    private fun alpha(cutoffHz: Float, dtSec: Float): Float {
+        val tau = 1f / (2f * Math.PI.toFloat() * cutoffHz)
+        return 1f / (1f + tau / dtSec)
+    }
+}
+
+/**
+ * Per-landmark stabilizer: one One Euro filter per coordinate plus a
+ * micro-jitter deadband. When the face is essentially still, sub-deadband
+ * noise never moves the mesh (no shaking picture); real motion passes
+ * through the velocity-adaptive filter immediately. Expression landmarks
+ * use a higher cutoff so blink/talk stay instant.
+ */
+class LandmarkStabilizer(vertexCount: Int) {
+    private val filtersX = Array(vertexCount) { OneEuroFilter() }
+    private val filtersY = Array(vertexCount) { OneEuroFilter() }
+    private val exprX = Array(vertexCount) { OneEuroFilter(minCutoffHz = 2.6f, beta = 0.9f) }
+    private val exprY = Array(vertexCount) { OneEuroFilter(minCutoffHz = 2.6f, beta = 0.9f) }
+    private var initialized = false
+
+    fun reset(landmarks: FloatArray, count: Int) {
+        for (i in 0 until count) {
+            filtersX[i].reset(landmarks[i * 2])
+            filtersY[i].reset(landmarks[i * 2 + 1])
+            exprX[i].reset(landmarks[i * 2])
+            exprY[i].reset(landmarks[i * 2 + 1])
+        }
+        initialized = true
+    }
+
+    /**
+     * Writes stabilized landmarks into [out]. [isExpression] marks
+     * lips/eyelids/brows. Returns mean absolute movement of the output,
+     * for occlusion/jitter diagnostics.
+     */
+    fun stabilize(
+        raw: FloatArray,
+        out: FloatArray,
+        count: Int,
+        dtMs: Long,
+        isExpression: BooleanArray
+    ): Float {
+        if (!initialized) {
+            reset(raw, count)
+            System.arraycopy(raw, 0, out, 0, count * 2)
+            return 0f
+        }
+        var movement = 0f
+        for (i in 0 until count) {
+            val fx = if (isExpression[i]) exprX[i] else filtersX[i]
+            val fy = if (isExpression[i]) exprY[i] else filtersY[i]
+            var nx = fx.filter(raw[i * 2], dtMs)
+            var ny = fy.filter(raw[i * 2 + 1], dtMs)
+            // Deadband: hold perfectly still under micro-jitter when the
+            // landmark is not genuinely moving.
+            if (kotlin.math.abs(nx - out[i * 2]) < DEADBAND &&
+                kotlin.math.abs(fx.velocity) < DEADBAND_VELOCITY
+            ) nx = out[i * 2]
+            if (kotlin.math.abs(ny - out[i * 2 + 1]) < DEADBAND &&
+                kotlin.math.abs(fy.velocity) < DEADBAND_VELOCITY
+            ) ny = out[i * 2 + 1]
+            movement += kotlin.math.abs(nx - out[i * 2]) + kotlin.math.abs(ny - out[i * 2 + 1])
+            out[i * 2] = nx
+            out[i * 2 + 1] = ny
+        }
+        return if (count > 0) movement / count else 0f
+    }
+
+    companion object {
+        /** Normalised-coordinate deadband (~0.4px on a 720px-wide preview). */
+        const val DEADBAND = 0.0006f
+        const val DEADBAND_VELOCITY = 0.02f
+    }
+}
+
+/** Per-channel colour statistics of a face region. */
+data class ColourStats(
+    val meanR: Float, val meanG: Float, val meanB: Float,
+    val stdR: Float, val stdG: Float, val stdB: Float
+)
+
+/**
+ * Reinhard-style colour transfer: map source skin statistics onto live
+ * skin statistics per channel (scale = std ratio, offset = mean shift),
+ * clamped so identity/contrast survive. Automatic skin-colour matching:
+ * the swapped face takes the live face's tone and lighting without the
+ * user touching anything. Returns [scaleR, offsetR, scaleG, offsetG,
+ * scaleB, offsetB] in 0..255 space.
+ */
+fun colourTransfer(source: ColourStats, live: ColourStats, strength: Float = 0.85f): FloatArray {
+    fun channel(srcMean: Float, srcStd: Float, liveMean: Float, liveStd: Float): FloatArray {
+        val rawScale = if (srcStd > 4f) liveStd / srcStd else 1f
+        val scale = (1f + (rawScale.coerceIn(0.55f, 1.8f) - 1f) * strength)
+            .coerceIn(0.6f, 1.7f)
+        val offset = (liveMean - srcMean * scale) * strength
+        return floatArrayOf(scale, offset.coerceIn(-70f, 70f))
+    }
+    val r = channel(source.meanR, source.stdR, live.meanR, live.stdR)
+    val g = channel(source.meanG, source.stdG, live.meanG, live.stdG)
+    val b = channel(source.meanB, source.stdB, live.meanB, live.stdB)
+    return floatArrayOf(r[0], r[1], g[0], g[1], b[0], b[1])
+}
+
+/**
+ * Occlusion heuristic tracker. A hand raised over the face makes landmark
+ * geometry jump/shrink and jitter spike while the model tries to fit a
+ * face to fingers. When that signature appears, the swap holds its last
+ * good pose briefly and fades rather than painting over the hand or
+ * snapping to garbage; it recovers smoothly when clean tracking returns.
+ * Honest limit: this is a geometry heuristic, not hand segmentation.
+ */
+class OcclusionTracker {
+    var occlusionAlpha: Float = 1f
+        private set
+    private var suspectFrames = 0
+    private var cleanFrames = 0
+    private var lastBboxArea = -1f
+    private var baselineBboxArea = -1f
+    private var lastCentroidX = -1f
+    private var lastCentroidY = -1f
+
+    /** True while the current frame looks occluded (hold last good pose). */
+    fun onFrame(landmarks: FloatArray, meanJitter: Float, dtMs: Long): Boolean {
+        val area = landmarkBboxArea(landmarks)
+        var cx = 0f; var cy = 0f; var samples = 0
+        var i = 0
+        while (i < landmarks.size / 2) {
+            cx += landmarks[i * 2]; cy += landmarks[i * 2 + 1]; samples++; i += 16
+        }
+        if (samples > 0) { cx /= samples; cy /= samples }
+        val areaJump = if (lastBboxArea > 0f && area > 0f) {
+            kotlin.math.abs(area - lastBboxArea) / lastBboxArea
+        } else 0f
+        val centroidJump = if (lastCentroidX >= 0f) {
+            kotlin.math.hypot(cx - lastCentroidX, cy - lastCentroidY)
+        } else 0f
+        lastBboxArea = area
+        lastCentroidX = cx
+        lastCentroidY = cy
+        // Clean head motion: centroid moves but bbox/jitter stay sane.
+        // Occlusion: bbox collapses/swells AND jitter spikes together.
+        val areaDeviation = if (baselineBboxArea > 0f && area > 0f) {
+            kotlin.math.abs(area - baselineBboxArea) / baselineBboxArea
+        } else 0f
+        val suspect = (areaJump > 0.38f && meanJitter > 0.012f) ||
+            (areaDeviation > 0.35f && meanJitter > 0.012f) ||
+            (centroidJump > 0.16f && meanJitter > 0.02f)
+        if (suspect) {
+            suspectFrames++
+            cleanFrames = 0
+        } else {
+            cleanFrames++
+            if (cleanFrames >= 3) suspectFrames = 0
+            // Baseline only learns from clean tracking.
+            baselineBboxArea = if (baselineBboxArea <= 0f) area
+            else baselineBboxArea + (area - baselineBboxArea) * 0.08f
+        }
+        val occluded = suspectFrames >= 2
+        val target = if (occluded) 0.25f else 1f
+        val step = smoothingAlpha(if (occluded) 0.35f else 0.18f, dtMs)
+        occlusionAlpha += (target - occlusionAlpha) * step
+        return occluded
+    }
+
+    fun reset() {
+        occlusionAlpha = 1f
+        suspectFrames = 0
+        cleanFrames = 0
+        lastBboxArea = -1f
+        baselineBboxArea = -1f
+        lastCentroidX = -1f
+        lastCentroidY = -1f
+    }
+}
+
+/**
+ * Spring-lag sway for the hair layer: hair follows head acceleration with
+ * a damped spring so it shakes alive instead of being glued static or
+ * floating. State is a 2D offset + roll; [update] integrates toward the
+ * head-driven target with stiffness/damping tuned for a soft lag.
+ */
+class HairSway(
+    private val stiffness: Float = 90f,
+    private val damping: Float = 11f
+) {
+    var offsetX = 0f
+        private set
+    var offsetY = 0f
+        private set
+    var rollDeg = 0f
+        private set
+    private var velX = 0f
+    private var velY = 0f
+    private var velRoll = 0f
+
+    /**
+     * [headVelX]/[headVelY] normalised landmark velocity per second,
+     * [headRollDeg] current head roll. Hair target lags opposite the
+     * motion; the spring chases it, overshooting slightly on shake.
+     */
+    fun update(headVelX: Float, headVelY: Float, headRollDeg: Float, dtMs: Long) {
+        val dt = (dtMs.coerceIn(1L, 100L)) / 1000f
+        val targetX = (-headVelX * 0.045f).coerceIn(-0.06f, 0.06f)
+        val targetY = (-headVelY * 0.035f).coerceIn(-0.05f, 0.05f)
+        val targetRoll = (headRollDeg * 0.82f).coerceIn(-28f, 28f)
+        velX += ((targetX - offsetX) * stiffness - velX * damping) * dt
+        velY += ((targetY - offsetY) * stiffness - velY * damping) * dt
+        velRoll += ((targetRoll - rollDeg) * stiffness - velRoll * damping) * dt
+        offsetX += velX * dt
+        offsetY += velY * dt
+        rollDeg += velRoll * dt
+    }
+
+    fun reset() {
+        offsetX = 0f; offsetY = 0f; rollDeg = 0f
+        velX = 0f; velY = 0f; velRoll = 0f
+    }
+}

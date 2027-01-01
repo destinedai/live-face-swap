@@ -180,7 +180,9 @@ class VoiceDspTest {
         val output = runShifter(input, 0.0, 1.0)
         var maxError = 0f
         for (i in sampleRate / 2 until output.size) {
-            maxError = maxOf(maxError, abs(output[i] - input[i - 2048]))
+            // Bypass delay must equal vocoder latency fftSize-hopSize=1536,
+            // not fftSize, or Natural crossfades 512 samples out of phase.
+            maxError = maxOf(maxError, abs(output[i] - input[i - 1536]))
         }
         assertTrue("natural bypass error too large: $maxError", maxError < 0.02f)
     }

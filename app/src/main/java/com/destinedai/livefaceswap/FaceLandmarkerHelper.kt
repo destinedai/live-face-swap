@@ -82,6 +82,20 @@ class FaceLandmarkerHelper(
     @Volatile
     private var pendingGeneration = -1
 
+    /**
+     * Dedicated inference bitmap: written ONLY when no inference is in
+     * flight, so MediaPipe never reads a frame the analyzer is overwriting.
+     * The previous 4-bitmap pool rotated every camera frame regardless of
+     * inference state; on slower phones inference outlived the pool and the
+     * model read torn half-old/half-new frames (shaking/corrupt landmarks).
+     */
+    private var inferenceBitmap: Bitmap? = null
+    private val inferenceCanvas = Canvas()
+    private val inferencePaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    /** True while a live inference is running (frame should be dropped). */
+    val isLiveBusy: Boolean get() = liveInFlight.get()
+
     /** Warm-up blank kept alive until close: detectAsync reads it async. */
     private var warmUpBitmap: Bitmap? = null
 
@@ -242,15 +256,24 @@ class FaceLandmarkerHelper(
             droppedFrames++
             return false
         }
-        pendingFrameWidth = bitmap.width
-        pendingFrameHeight = bitmap.height
+        // Copy into the dedicated inference bitmap (gate already held, so
+        // no in-flight inference can be reading it). The caller's bitmap
+        // returns to its pool immediately and may be overwritten safely.
+        val target = inferenceBitmap?.takeIf {
+            it.width == bitmap.width && it.height == bitmap.height && !it.isRecycled
+        } ?: Bitmap.createBitmap(bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888)
+            .also { inferenceBitmap = it }
+        inferenceCanvas.setBitmap(target)
+        inferenceCanvas.drawBitmap(bitmap, 0f, 0f, inferencePaint)
+        pendingFrameWidth = target.width
+        pendingFrameHeight = target.height
         pendingGeneration = generation
         // MediaPipe requires strictly increasing timestamps in live-stream mode.
         var timestamp = SystemClock.uptimeMillis()
         if (timestamp <= lastTimestampMs) timestamp = lastTimestampMs + 1
         lastTimestampMs = timestamp
         return try {
-            val mpImage = BitmapImageBuilder(bitmap).build()
+            val mpImage = BitmapImageBuilder(target).build()
             landmarker.detectAsync(mpImage, timestamp)
             true
         } catch (t: Throwable) {
