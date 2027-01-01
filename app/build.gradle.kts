@@ -16,8 +16,8 @@ android {
         applicationId = "com.destinedai.livefaceswap"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.4.1"
+        versionCode = 8
+        versionName = "1.4.2"
 
         // MediaPipe ships native libraries for these ABIs. Restricting to them
         // keeps the APK as small as possible without losing real devices.
@@ -71,7 +71,81 @@ android {
     }
 }
 
+// Surface the exact failure in GitHub Actions public annotations. The
+// bundled "Build, test and lint" step otherwise shows only exit code 1
+// to anyone without log access, which cost two blind CI cycles. Workflow
+// commands printed to stdout become annotations on the run page. Local
+// builds are unaffected (guarded by GITHUB_ACTIONS).
+fun ghAnnotationEscape(text: String): String = text
+    .replace("%", "%25")
+    .replace("\r", "%0D")
+    .replace("\n", "%0A")
+
+val inGitHubActions = System.getenv("GITHUB_ACTIONS") == "true"
+
+if (inGitHubActions) {
+    gradle.addListener(object : org.gradle.api.execution.TaskExecutionListener {
+        override fun beforeExecute(task: org.gradle.api.Task) = Unit
+
+        override fun afterExecute(
+            task: org.gradle.api.Task,
+            state: org.gradle.api.tasks.TaskState
+        ) {
+            val failure = state.failure ?: return
+            val chain = generateSequence(failure as Throwable?) { it.cause }
+                .mapNotNull { it.message?.takeIf { message -> message.isNotBlank() } }
+                .distinct()
+                .joinToString(" | ")
+                .take(900)
+            println(
+                "::error title=Gradle task ${task.path} failed::" +
+                    ghAnnotationEscape(chain.ifBlank { failure.toString() })
+            )
+        }
+    })
+}
+
 tasks.withType<Test>().configureEach {
+    // Robolectric native graphics plus the full suite can pressure the
+    // default test-worker heap on shared CI runners; give it headroom.
+    maxHeapSize = "2g"
+    if (inGitHubActions) {
+        addTestListener(object : org.gradle.api.tasks.testing.TestListener {
+            override fun beforeSuite(
+                suite: org.gradle.api.tasks.testing.TestDescriptor
+            ) = Unit
+
+            override fun beforeTest(
+                descriptor: org.gradle.api.tasks.testing.TestDescriptor
+            ) = Unit
+
+            override fun afterTest(
+                descriptor: org.gradle.api.tasks.testing.TestDescriptor,
+                result: org.gradle.api.tasks.testing.TestResult
+            ) {
+                if (result.resultType !=
+                    org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE
+                ) {
+                    return
+                }
+                val chain = generateSequence(result.exception as Throwable?) { it.cause }
+                    .mapNotNull { it.message?.takeIf { message -> message.isNotBlank() } }
+                    .distinct()
+                    .joinToString(" | ")
+                    .take(900)
+                println(
+                    "::error title=Test failed: " +
+                        "${descriptor.className}.${descriptor.name}::" +
+                        ghAnnotationEscape(chain.ifBlank { "no exception message" })
+                )
+            }
+
+            override fun afterSuite(
+                suite: org.gradle.api.tasks.testing.TestDescriptor,
+                result: org.gradle.api.tasks.testing.TestResult
+            ) = Unit
+        })
+    }
     // Test workers talk to Gradle over a localhost socket; preferring IPv4
     // avoids worker-connection failures on hosts with broken IPv6 loopback.
     jvmArgs("-Djava.net.preferIPv4Stack=true")
@@ -170,20 +244,48 @@ val downloadFaceModel by tasks.registering {
         logger.lifecycle("Downloading FaceLandmarker model to ${target.path} …")
         // Download to a temp file, verify, then atomically replace: an
         // interrupted download can never leave a truncated model bundled.
+        // Retry transient network failures (CI runners fetch this fresh
+        // every run); a checksum mismatch is never retried into silence —
+        // it fails the build with both hashes after the last attempt.
         val temp = File(target.parentFile, target.name + ".tmp")
-        val connection = url.openConnection().apply {
-            connectTimeout = 30_000
-            readTimeout = 60_000
+        var lastFailure: Exception? = null
+        var downloaded = false
+        for (attempt in 1..3) {
+            try {
+                val connection = url.openConnection().apply {
+                    connectTimeout = 30_000
+                    readTimeout = 60_000
+                }
+                connection.getInputStream().use { input ->
+                    temp.outputStream().use { output -> input.copyTo(output) }
+                }
+                val actual = sha256(temp)
+                if (actual != faceModelSha256) {
+                    temp.delete()
+                    throw GradleException(
+                        "FaceLandmarker model checksum mismatch: expected " +
+                            "$faceModelSha256, got $actual"
+                    )
+                }
+                downloaded = true
+                break
+            } catch (failure: Exception) {
+                lastFailure = failure
+                temp.delete()
+                if (attempt < 3) {
+                    logger.lifecycle(
+                        "Model download attempt $attempt failed " +
+                            "(${failure.message}); retrying…"
+                    )
+                    Thread.sleep(2_000L * attempt)
+                }
+            }
         }
-        connection.getInputStream().use { input ->
-            temp.outputStream().use { output -> input.copyTo(output) }
-        }
-        val actual = sha256(temp)
-        if (actual != faceModelSha256) {
-            temp.delete()
+        if (!downloaded) {
             throw GradleException(
-                "FaceLandmarker model checksum mismatch: expected " +
-                    "$faceModelSha256, got $actual"
+                "FaceLandmarker model download failed after 3 attempts: " +
+                    "${lastFailure?.message}",
+                lastFailure
             )
         }
         if (!temp.renameTo(target)) {

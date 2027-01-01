@@ -32,7 +32,7 @@ never leave your device.
 
 ## Features
 
-*Version 1.4.1 — zoom (pinch, double-tap, slider pill) on front and back cameras with the swap mesh, photo and recording staying aligned at every ratio; fully automatic adaptive quality that holds the frame budget without settings; plus the 1.3.0 reliability fixes (front-camera mesh, photo recognition retries with approximate-alignment fallback, clean Natural voice bypass, voice/recording sync).*
+*Version 1.4.2 — zoom (pinch, double-tap, slider pill) on front and back cameras with the swap mesh, photo and recording staying aligned at every ratio; fully automatic adaptive quality that holds the frame budget without settings; plus the 1.3.0 reliability fixes (front-camera mesh, photo recognition retries with approximate-alignment fallback, clean Natural voice bypass, voice/recording sync).*
 
 - **Real-time face swap like a camera** — full-screen preview with a clean,
   normal-camera interface: a big round shutter button with **Photo | Video**
