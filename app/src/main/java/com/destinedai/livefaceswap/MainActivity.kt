@@ -55,7 +55,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -1049,100 +1048,187 @@ class MainActivity : ComponentActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    /** Handles the picked photo: decode, recognise the face, lock it in. */
+    /** Prepared photo data, computed OFF the UI thread (v1.5.0). */
+    private class PreparedPhoto(
+        val averageColor: Int,
+        val colourStats: ColourStats?,
+        val mouthColour: FloatArray?,
+        val hair: Pair<Bitmap, FloatArray>?
+    )
+
+    /**
+     * Handles the picked photo: decode, recognise, prepare, lock in.
+     *
+     * v1.5.0 CRASH FIX: photo input must NEVER close the app. Before,
+     * lockInSource ran on the UI thread and built the hair layer there
+     * (ML segmenter init/inference + pixel loops), and neither the
+     * executor body nor the UI callback was guarded — any exception
+     * (or a native GPU-delegate crash / ANR) closed the app on photo
+     * input. Now every heavy stage runs on photoExecutor inside
+     * safePhotoStage fallbacks, and the UI callback only applies
+     * prepared data inside a final guard.
+     */
     private fun onPhotoPicked(uri: Uri) {
         setStatus(R.string.status_recognising, sticky = true)
         val pickedAtMs = SystemClock.uptimeMillis()
         val generation = ++photoGeneration
+        val anglePhoto = pendingAnglePhoto
         photoExecutor.execute {
-            val bitmap = decodePhoto(uri)
-            val decodedMs = SystemClock.uptimeMillis() - pickedAtMs
-            if (bitmap == null) {
+            var bitmap: Bitmap? = null
+            try {
+                bitmap = safePhotoStage(null) { decodePhoto(uri) }
+                val decodedMs = SystemClock.uptimeMillis() - pickedAtMs
+                if (bitmap == null) {
+                    runOnUiThread {
+                        if (generation == photoGeneration) {
+                            setStatus(R.string.status_photo_unreadable)
+                        }
+                    }
+                    return@execute
+                }
+                val photo = bitmap
+                safePhotoStage(Unit) {
+                    if (!landmarkerHelper.isReady) landmarkerHelper.warmUp()
+                }
+                val result = safePhotoStage<PhotoDetectionResult>(
+                    PhotoDetectionResult.ModelUnavailable
+                ) { landmarkerHelper.detectInPhoto(photo) }
+                Log.i(
+                    TAG,
+                    "Upload: decode ${decodedMs}ms, detection $result in " +
+                        "${SystemClock.uptimeMillis() - pickedAtMs}ms total"
+                )
+                // Heavy preparation OFF the UI thread, each stage guarded.
+                Log.i(TAG, "PhotoStage:prepare result=$result")
+                val prepared: PreparedPhoto? = when (result) {
+                    is PhotoDetectionResult.Found -> if (
+                        result.landmarks.size < 468 * 2 ||
+                        result.landmarks.any { it.isNaN() || it.isInfinite() }
+                    ) {
+                        // Empty/short/NaN landmarks: approximate fallback,
+                        // never index into them (Gemini crash rank 4).
+                        Log.w(TAG, "PhotoStage:landmarks invalid, fallback")
+                        PreparedPhoto(Color.GRAY, null, null, null)
+                    } else PreparedPhoto(
+                        averageColor = safePhotoStage(Color.GRAY) {
+                            averageFaceColor(photo, result.landmarks)
+                        },
+                        colourStats = safePhotoStage(null) {
+                            faceColourStats(photo, result.landmarks)
+                        },
+                        mouthColour = safePhotoStage(null) {
+                            sampleMouthColour(photo, result.landmarks)
+                        },
+                        hair = safePhotoStage(null) {
+                            buildHairLayer(photo, result.landmarks)
+                        }
+                    )
+                    else -> {
+                        val rect = safePhotoStage(
+                            floatArrayOf(0.25f, 0.2f, 0.5f, 0.6f)
+                        ) { fallbackFaceRect(photo.width, photo.height) }
+                        PreparedPhoto(
+                            averageColor = safePhotoStage(Color.GRAY) {
+                                averageRegionColor(photo, rect)
+                            },
+                            colourStats = null,
+                            mouthColour = null,
+                            hair = null
+                        )
+                    }
+                }
+                runOnUiThread {
+                    try {
+                        if (generation != photoGeneration) {
+                            prepared?.hair?.first?.recycle()
+                            photo.recycle()
+                            return@runOnUiThread
+                        }
+                        pendingAnglePhoto = false
+                        when (result) {
+                            is PhotoDetectionResult.Found -> {
+                                if (anglePhoto && swapEngine.hasSource) {
+                                    val yaw = safePhotoStage(0f) {
+                                        poseFromLandmarks(result.landmarks, null).yawDeg
+                                    }
+                                    swapEngine.addAngleSource(
+                                        photo, result.landmarks,
+                                        prepared!!.averageColor, yaw
+                                    )
+                                    retiredSourceBitmaps.add(photo)
+                                    prepared.hair?.first?.recycle()
+                                    setStatus(R.string.status_angle_photo_added)
+                                } else if (result.landmarks.size < 468 * 2) {
+                                    lockInSource(
+                                        photo, null, prepared!!, approximate = true
+                                    )
+                                } else {
+                                    lockInSource(
+                                        photo, result.landmarks, prepared!!,
+                                        approximate = false
+                                    )
+                                }
+                            }
+                            PhotoDetectionResult.NoFace -> lockInSource(
+                                photo, null, prepared!!, approximate = true
+                            )
+                            PhotoDetectionResult.ModelUnavailable -> {
+                                if (landmarkerHelper.isReady) {
+                                    lockInSource(
+                                        photo, null, prepared!!, approximate = true
+                                    )
+                                } else {
+                                    photo.recycle()
+                                    setStatus(
+                                        R.string.status_model_failed, sticky = true
+                                    )
+                                }
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        // Last-resort guard: a photo must never close the app.
+                        Log.e(TAG, "Photo lock-in failed; app stays open", t)
+                        safePhotoStage(Unit) {
+                            setStatus(R.string.status_photo_unreadable)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Photo processing failed; app stays open", t)
                 runOnUiThread {
                     if (generation == photoGeneration) {
                         setStatus(R.string.status_photo_unreadable)
-                    }
-                }
-                return@execute
-            }
-            if (!landmarkerHelper.isReady) landmarkerHelper.warmUp()
-            val result = landmarkerHelper.detectInPhoto(bitmap)
-            Log.i(
-                TAG,
-                "Upload: decode ${decodedMs}ms, detection $result in " +
-                    "${SystemClock.uptimeMillis() - pickedAtMs}ms total"
-            )
-            runOnUiThread {
-                if (generation != photoGeneration) {
-                    bitmap.recycle()
-                    return@runOnUiThread
-                }
-                when (result) {
-                    is PhotoDetectionResult.Found -> {
-                        val averageColor = averageFaceColor(bitmap, result.landmarks)
-                        if (pendingAnglePhoto && swapEngine.hasSource) {
-                            pendingAnglePhoto = false
-                            val yaw = poseFromLandmarks(result.landmarks, null).yawDeg
-                            swapEngine.addAngleSource(
-                                bitmap, result.landmarks, averageColor, yaw
-                            )
-                            retiredSourceBitmaps.add(bitmap)
-                            setStatus(R.string.status_angle_photo_added)
-                        } else {
-                            pendingAnglePhoto = false
-                            lockInSource(bitmap, result.landmarks, averageColor, approximate = false)
-                        }
-                    }
-                    PhotoDetectionResult.NoFace -> {
-                        // Never dead-end on an ordinary photo: swap with
-                        // approximate centred alignment and say so. Tapping
-                        // the face button again picks a different photo.
-                        val rect = fallbackFaceRect(bitmap.width, bitmap.height)
-                        val averageColor = averageRegionColor(bitmap, rect)
-                        lockInSource(bitmap, null, averageColor, approximate = true)
-                    }
-                    PhotoDetectionResult.ModelUnavailable -> {
-                        if (landmarkerHelper.isReady) {
-                            // Live tracking works; only photo recognition
-                            // failed. Fallback alignment still swaps.
-                            val rect = fallbackFaceRect(bitmap.width, bitmap.height)
-                            val averageColor = averageRegionColor(bitmap, rect)
-                            lockInSource(bitmap, null, averageColor, approximate = true)
-                        } else {
-                            bitmap.recycle()
-                            setStatus(R.string.status_model_failed, sticky = true)
-                        }
                     }
                 }
             }
         }
     }
 
+    /** UI thread only: applies prepared data, no heavy work here. */
     private fun lockInSource(
         bitmap: Bitmap,
         landmarks: FloatArray?,
-        averageColor: Int,
+        prepared: PreparedPhoto,
         approximate: Boolean
     ) {
         val previous = sourceBitmap
         sourceBitmap = bitmap
         if (landmarks != null) {
-            swapEngine.setSource(bitmap, landmarks, averageColor)
-            swapEngine.setSourceColourStats(faceColourStats(bitmap, landmarks))
-            sampleMouthColour(bitmap, landmarks)?.let {
+            swapEngine.setSource(bitmap, landmarks, prepared.averageColor)
+            swapEngine.setSourceColourStats(prepared.colourStats)
+            prepared.mouthColour?.let {
                 swapEngine.setMouthInteriorColor(it[0], it[1], it[2])
             }
-            val hair = buildHairLayer(bitmap, landmarks)
-            swapEngine.setHairLayer(hair?.first, hair?.second)
-            hair?.first?.let { retiredSourceBitmaps.add(it) }
+            swapEngine.setHairLayer(prepared.hair?.first, prepared.hair?.second)
+            prepared.hair?.first?.let { retiredSourceBitmaps.add(it) }
         } else {
-            swapEngine.setSourceFallback(bitmap, averageColor)
+            swapEngine.setSourceFallback(bitmap, prepared.averageColor)
             swapEngine.setSourceColourStats(null)
             swapEngine.setHairLayer(null, null)
         }
         setSwapEnabled(true)
         faceLockedAnnounced = false
-        onSourceFaceLoaded(bitmap, landmarks)
+        safePhotoStage(Unit) { onSourceFaceLoaded(bitmap, landmarks) }
         if (previous != null && previous !== bitmap) retiredSourceBitmaps.add(previous)
         if (approximate) {
             setStatus(R.string.status_face_approx)
@@ -1200,7 +1286,8 @@ class MainActivity : ComponentActivity() {
         val (mr, sr) = meanStd(sumR, sqR)
         val (mg, sg) = meanStd(sumG, sqG)
         val (mb, sb) = meanStd(sumB, sqB)
-        return ColourStats(mr, mg, mb, sr, sg, sb)
+        if (!listOf(mr, mg, mb, sr, sg, sb).all { it.isFinite() }) return null
+        return ColourStats(mr, mg, mb, maxOf(sr, 1f), maxOf(sg, 1f), maxOf(sb, 1f))
     }
 
     /**
@@ -1213,8 +1300,13 @@ class MainActivity : ComponentActivity() {
         bitmap: Bitmap,
         landmarks: FloatArray
     ): Pair<Bitmap, FloatArray>? {
-        buildHairLayerMl(bitmap, landmarks)?.let { return it }
-        return buildHairLayerHeuristic(bitmap, landmarks)
+        // Each matte path guarded: ML failure -> heuristic -> no layer.
+        safePhotoStage<Pair<Bitmap, FloatArray>?>(null) {
+            buildHairLayerMl(bitmap, landmarks)
+        }?.let { return it }
+        return safePhotoStage(null) {
+            buildHairLayerHeuristic(bitmap, landmarks)
+        }
     }
 
     private fun buildHairLayerMl(
@@ -1465,35 +1557,34 @@ class MainActivity : ComponentActivity() {
      */
     private fun decodePhoto(uri: Uri): Bitmap? {
         return try {
-            // Read the photo bytes once; bounds, pixels and EXIF all come
-            // from memory instead of three provider stream opens.
-            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return null
+            // Bounds FIRST from a stream (v1.5.0): never readBytes() the
+            // whole file into memory — a huge photo could OOM before
+            // sampling. Corrupt/absurd bounds reject cleanly.
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-
-            var sampleSize = 1
-            while (maxOf(bounds.outWidth, bounds.outHeight) / (sampleSize * 2) >=
-                MAX_PHOTO_DIMENSION
-            ) {
-                sampleSize *= 2
-            }
+            contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, bounds)
+            } ?: return null
+            val plan = photoDecodePlan(bounds.outWidth, bounds.outHeight)
+                ?: return null
             val options = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
+                inSampleSize = plan.sampleSize
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            var bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-                ?: return null
-
-            // Honour every EXIF orientation, including the flip/transpose
-            // variants front-camera selfies commonly carry. Handling only
-            // pure rotations left transposed photos sideways, and face
-            // detection then failed on a photo that looked fine in gallery.
-            val orientation = ByteArrayInputStream(bytes).use { stream ->
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-                )
+            var bitmap = contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, options)
+            } ?: return null
+            if (bitmap.width <= 0 || bitmap.height <= 0) {
+                bitmap.recycle()
+                return null
+            }
+            // Honour every EXIF orientation, including flip/transpose.
+            val orientation = safePhotoStage(ExifInterface.ORIENTATION_NORMAL) {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
             }
             val matrix = Matrix()
             when (orientation) {
@@ -1516,8 +1607,6 @@ class MainActivity : ComponentActivity() {
                 if (transformed !== bitmap) bitmap.recycle()
                 bitmap = transformed
             }
-            // Exact cap (sample-size alone can leave ~2x the target, which
-            // slows detection and texture upload for no quality gain).
             val longest = maxOf(bitmap.width, bitmap.height)
             if (longest > MAX_PHOTO_DIMENSION) {
                 val scale = MAX_PHOTO_DIMENSION.toFloat() / longest
@@ -1531,8 +1620,6 @@ class MainActivity : ComponentActivity() {
                 bitmap = scaled
             }
             if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.hasAlpha()) {
-                // Composite transparency onto white: transparent pixels read
-                // as black to the model and can hide the face entirely.
                 val copy = Bitmap.createBitmap(
                     bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888
                 )

@@ -16,8 +16,8 @@ android {
         applicationId = "com.destinedai.livefaceswap"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.4.9"
+        versionCode = 16
+        versionName = "1.5.0"
 
         // MediaPipe ships native libraries for these ABIs. Restricting to them
         // keeps the APK as small as possible without losing real devices.
