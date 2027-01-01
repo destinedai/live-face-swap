@@ -615,7 +615,11 @@ class VoiceChangerEngine(private val context: Context) {
     companion object {
         private const val TAG = "VoiceChangerEngine"
         private const val SAMPLE_RATE = 48_000
-        private const val CHUNK_FRAMES = 512
+        // 256 frames = 5.3 ms at 48 kHz (within the 128-256 low-latency
+        // budget; was 512 = 10.7 ms). HAL buffers below are
+        // max(device minimum, 2 chunks) — the device minimum can still
+        // dominate on real hardware, the chunk is what we control.
+        private const val CHUNK_FRAMES = 256
         private const val WAV_HEADER_BYTES = 44
         /** 10 minutes of 48 kHz 16-bit mono. */
         private const val MAX_CLIP_BYTES = 48_000L * 2L * 600L

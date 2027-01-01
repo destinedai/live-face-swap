@@ -10,7 +10,6 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
-import kotlin.math.tanh
 
 /**
  * Real-time voice transformation DSP, in pure Kotlin with no Android
@@ -31,11 +30,18 @@ import kotlin.math.tanh
  *  - Parameters (pitch, formant, brightness) are smoothed toward their
  *    targets every frame, so switching presets or dragging sliders is
  *    click-free.
- *  - A gentle noise gate and soft limiter keep the output clean and prevent
- *    clipping or feedback squeal when monitoring through speakers.
+ *  - Finishing chain, in order: dBFS noise gate (-42 dBFS open / -48 dBFS
+ *    close, hysteresis + hold) -> brightness EQ -> tremor -> de-esser
+ *    (5.5-7.5 kHz band, at most -6 dB) -> 3:1 compressor (-18 dBFS
+ *    threshold) -> brickwall limiter at -1 dBFS. The de-esser/compressor
+ *    are faded out on the Natural bypass so Natural stays a clean,
+ *    level-true delay; the gate and limiter always run.
  *
- * Latency is one FFT frame (2048 samples ≈ 43 ms at 48 kHz) plus hop
- * buffering. All buffers are pre-allocated; [process] allocates nothing.
+ * Honest latency: the vocoder emits input sample 0 after fftSize-hopSize
+ * samples (1536 = 32.0 ms at 48 kHz for 2048/512), plus one input chunk
+ * and one output chunk of buffering in the engine (256 frames each =
+ * 5.3 ms) — see [dspLatencyMs] / [latencyBudgetMs]. All buffers are
+ * pre-allocated; [process] allocates nothing.
  */
 class VoicePitchShifter(
     private val sampleRate: Int = 48_000,
@@ -84,8 +90,11 @@ class VoicePitchShifter(
 
     // Brightness EQ state (one-pole low-pass blend).
     private var lowPassState = 0.0
-    private var gateGain = 0.0
-    private var gateTarget = 0.0
+
+    // Finishing-chain dynamics (see class doc for order/parameters).
+    private val gate = DbNoiseGate(sampleRate)
+    private val deEsser = DeEsser(sampleRate)
+    private val compressorLimiter = VoiceCompressorLimiter(sampleRate)
 
     // Natural-preset bypass: a phase vocoder at ratio 1.0 still colours the
     // voice (bin remapping, phasiness), so near-neutral settings crossfade
@@ -98,13 +107,48 @@ class VoicePitchShifter(
     private var bypassWrite = 0
     private var bypassMix = 0.0
 
-    /** Applies a preset (or slider values) as new smoothed targets. */
+    /**
+     * Applies a preset (or slider values) as new smoothed targets.
+     * Pitch is clamped to ±12 semitones and the independent formant ratio
+     * to 0.80-1.25 (the range that stays natural; wider formant shifts
+     * were the chipmunk/robot artefact). Non-finite values fall back to
+     * neutral instead of poisoning the smoothed state.
+     */
     fun setSettings(pitchSemitones: Double, formantRatio: Double, brightness: Double, tremorDepth: Double) {
-        targetPitchRatio = 2.0.pow(pitchSemitones / 12.0)
-        targetFormantRatio = formantRatio.coerceIn(0.7, 1.4)
-        targetBrightness = brightness.coerceIn(-1.0, 1.0)
-        targetTremorDepth = tremorDepth.coerceIn(0.0, 0.15)
+        val pitch = if (pitchSemitones.isFinite()) pitchSemitones else 0.0
+        targetPitchRatio = 2.0.pow(
+            pitch.coerceIn(MIN_PITCH_SEMITONES, MAX_PITCH_SEMITONES) / 12.0
+        )
+        targetFormantRatio = (if (formantRatio.isFinite()) formantRatio else 1.0)
+            .coerceIn(MIN_FORMANT_RATIO, MAX_FORMANT_RATIO)
+        targetBrightness = (if (brightness.isFinite()) brightness else 0.0)
+            .coerceIn(-1.0, 1.0)
+        targetTremorDepth = (if (tremorDepth.isFinite()) tremorDepth else 0.0)
+            .coerceIn(0.0, 0.15)
     }
+
+    /** Vocoder/bypass delay in samples: fftSize - hopSize (1536 @ 2048/512). */
+    fun dspLatencySamples(): Int = fftSize - hopSize
+
+    /** DSP latency in ms (32.0 ms at 48 kHz); excludes engine chunking. */
+    fun dspLatencyMs(): Double = dspLatencySamples() * 1000.0 / sampleRate
+
+    /**
+     * End-to-end budget: DSP latency plus one input chunk and one output
+     * chunk of engine buffering (256 frames = 5.3 ms each at 48 kHz, so
+     * 42.7 ms total). The device HAL buffer (AudioRecord/AudioTrack
+     * minimum) can add more on real hardware; this is the part we control.
+     */
+    fun latencyBudgetMs(chunkFrames: Int = 256): Double =
+        dspLatencyMs() + 2.0 * max(chunkFrames, 0) * 1000.0 / sampleRate
+
+    /**
+     * Recommended A/V sync offset for the recorder: shift the audio
+     * timestamp earlier by the DSP latency, capped to the supported
+     * 0..-10 ms adjustment range (full -32 ms would delay video visibly;
+     * -10 ms is the largest correction the sync control allows).
+     */
+    fun recommendedSyncOffsetMs(): Double = clampSyncOffsetMs(-dspLatencyMs())
 
     /**
      * Processes [count] mono samples from [input] into [output] (same count).
@@ -117,7 +161,8 @@ class VoicePitchShifter(
         prevPhase.fill(0.0); synthPhase.fill(0.0); bypassDelay.fill(0.0)
         inWrite = 0; inAvailable = 0; outRead = 0; outWrite = 0; outAvailable = 0
         bypassWrite = 0; bypassMix = 0.0
-        lowPassState = 0.0; gateGain = 0.0; gateTarget = 0.0
+        lowPassState = 0.0; tremorPhase = 0.0
+        gate.reset(); deEsser.reset(); compressorLimiter.reset()
         pitchRatio = targetPitchRatio; formantRatio = targetFormantRatio
         brightness = targetBrightness; tremorDepth = targetTremorDepth
     }
@@ -133,7 +178,12 @@ class VoicePitchShifter(
         // overlap-add buffers forever).
         for (i in 0 until count) {
             val v = input[i].toDouble()
-            inFifo[inWrite] = if (v.isFinite()) v.coerceIn(-1.5, 1.5) else 0.0
+            val clean = if (v.isFinite()) v.coerceIn(-1.5, 1.5) else 0.0
+            // Gate detector runs on the (undelayed) input: the 32 ms DSP
+            // delay acts as lookahead, so the gate is fully open before
+            // the delayed onset arrives and hold covers the delayed tail.
+            gate.observe(clean)
+            inFifo[inWrite] = clean
             inWrite = (inWrite + 1) % inFifo.size
             if (inAvailable < inFifo.size) inAvailable++
         }
@@ -162,7 +212,9 @@ class VoicePitchShifter(
             val bypassTarget = if (isNeutral()) 1.0 else 0.0
             bypassMix += (bypassTarget - bypassMix) * 0.002
             val mixed = sample * (1.0 - bypassMix) + delayed * bypassMix
-            output[i] = finishSample(mixed).toFloat()
+            // De-esser/compressor fade with the vocoder path so the
+            // Natural bypass remains a clean, level-true delay.
+            output[i] = finishSample(mixed, dynamicsAmount = 1.0 - bypassMix).toFloat()
         }
     }
 
@@ -177,17 +229,6 @@ class VoicePitchShifter(
         val start = (inWrite - inAvailable + inFifo.size) % inFifo.size
         for (i in 0 until fftSize) {
             frame[i] = inFifo[(start + i) % inFifo.size]
-        }
-
-        // Noise gate level from this frame.
-        var sumSquares = 0.0
-        for (v in frame) sumSquares += v * v
-        val rms = sqrt(sumSquares / fftSize)
-        // Hysteresis so the gate does not chatter/pump at the threshold.
-        gateTarget = when {
-            rms > GATE_THRESHOLD -> 1.0
-            rms < GATE_THRESHOLD * 0.55 -> GATE_FLOOR
-            else -> gateTarget
         }
 
         // Window + FFT.
@@ -310,13 +351,15 @@ class VoicePitchShifter(
         outAvailable = min(outAvailable + hopSize, outFifo.size)
     }
 
-    /** Brightness EQ, tremor (aged presets), gate and soft limiting. */
-    private fun finishSample(sample: Double): Double {
-        // Per-sample gate smoothing: fast attack, slow release. Updating
-        // the gain once per FFT hop steps audibly (pumping/clicks).
-        val gateCoeff = if (gateTarget > gateGain) 0.01 else 0.0008
-        gateGain += (gateTarget - gateGain) * gateCoeff
-        var x = sample * gateGain
+    /**
+     * Finishing chain: gate -> brightness EQ -> tremor -> de-esser ->
+     * compressor -> -1 dBFS limiter. [dynamicsAmount] fades the
+     * de-esser/compressor out on the Natural bypass (gate and limiter
+     * always run: silence/feedback protection and the ceiling are not
+     * optional).
+     */
+    private fun finishSample(sample: Double, dynamicsAmount: Double): Double {
+        var x = (if (sample.isFinite()) sample else 0.0) * gate.nextGain()
         // One-pole low-pass; brightness blends between dark and present.
         val coefficient = 0.18 + 0.5 * ((brightness + 1.0) / 2.0) // 0.18…0.68
         lowPassState += coefficient * (x - lowPassState)
@@ -331,21 +374,265 @@ class VoicePitchShifter(
             tremorPhase += 2.0 * PI * TREMOR_HZ / sampleRate
             x *= 1.0 - tremorDepth + tremorDepth * sin(tremorPhase)
         }
-        // Soft limiter with a linear region: below the knee the signal is
-        // untouched (the old always-on tanh compressed and dulled every
-        // sample, including the Natural preset); above it, tanh rounds off.
-        val knee = 0.82
-        val ax = kotlin.math.abs(x)
-        if (ax <= knee) return x
-        val over = (ax - knee) / (1.0 - knee)
-        val limited = knee + (1.0 - knee) * tanh(over)
-        return if (x < 0) -limited else limited
+        x = deEsser.process(x, dynamicsAmount)
+        return compressorLimiter.process(x, dynamicsAmount)
     }
 
     companion object {
-        private const val GATE_THRESHOLD = 0.004
-        private const val GATE_FLOOR = 0.05
+        const val MIN_PITCH_SEMITONES = -12.0
+        const val MAX_PITCH_SEMITONES = 12.0
+        const val MIN_FORMANT_RATIO = 0.80
+        const val MAX_FORMANT_RATIO = 1.25
+        const val MIN_SYNC_OFFSET_MS = -10.0
+        const val MAX_SYNC_OFFSET_MS = 0.0
         private const val TREMOR_HZ = 5.0
+
+        /** Clamps a requested A/V sync offset to the supported 0..-10 ms. */
+        fun clampSyncOffsetMs(requestedMs: Double): Double =
+            if (requestedMs.isFinite()) {
+                requestedMs.coerceIn(MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS)
+            } else {
+                0.0
+            }
+    }
+}
+
+
+private fun linearToDb(linear: Double): Double =
+    20.0 * kotlin.math.log10(max(linear, 1e-12))
+
+private fun dbToLinear(db: Double): Double = 10.0.pow(db / 20.0)
+
+/** One-pole coefficient reaching ~95% of target in [timeMs]. */
+private fun smoothingCoeff(timeMs: Double, sampleRate: Int): Double =
+    1.0 - exp(-3.0 / (timeMs / 1000.0 * sampleRate))
+
+/** One-pole coefficient with time constant [timeMs] (~63% in that time). */
+private fun envelopeCoeff(timeMs: Double, sampleRate: Int): Double =
+    1.0 - exp(-1.0 / (timeMs / 1000.0 * sampleRate))
+
+/**
+ * dBFS noise gate with hysteresis, hold and smoothed gain.
+ *
+ * Opens above -42 dBFS (peak envelope), stays open through the
+ * -48..-42 dBFS band, and only starts closing after the level has been
+ * below -48 dBFS for the 100 ms hold — so word tails and inter-word
+ * pauses are not chopped and the gate cannot chatter at one threshold.
+ * Gain attack 2 ms, release 180 ms, closed floor -30 dB (not digital
+ * zero: a hard-zero floor makes room tone pump audibly on/off).
+ *
+ * [observe] feeds the detector; [nextGain] advances/returns the gain.
+ * Splitting them lets the shifter detect on undelayed input (lookahead)
+ * while applying gain to the delayed output. [process] is the combined
+ * form used by tests.
+ */
+internal class DbNoiseGate(private val sampleRate: Int) {
+    enum class State { CLOSED, OPEN, HOLD, RELEASING }
+
+    var state: State = State.CLOSED
+        private set
+    var gain: Double = FLOOR
+        private set
+    var levelDb: Double = -120.0
+        private set
+
+    private var envelope = 0.0
+    private var holdSamplesRemaining = 0
+    private val holdSamples = (HOLD_MS / 1000.0 * sampleRate).toInt()
+    private val envelopeDecay = exp(-1.0 / (ENVELOPE_DECAY_MS / 1000.0 * sampleRate))
+    private val attackCoeff = smoothingCoeff(ATTACK_MS, sampleRate)
+    private val releaseCoeff = smoothingCoeff(RELEASE_MS, sampleRate)
+
+    val isOpen: Boolean get() = state == State.OPEN || state == State.HOLD
+
+    fun observe(sample: Double) {
+        val magnitude = if (sample.isFinite()) kotlin.math.abs(sample) else 0.0
+        envelope = max(magnitude, envelope * envelopeDecay)
+        levelDb = linearToDb(envelope)
+        when (state) {
+            State.CLOSED, State.RELEASING -> {
+                if (levelDb > OPEN_DBFS) state = State.OPEN
+            }
+            State.OPEN -> {
+                if (levelDb < CLOSE_DBFS) {
+                    state = State.HOLD
+                    holdSamplesRemaining = holdSamples
+                }
+            }
+            State.HOLD -> {
+                if (levelDb >= CLOSE_DBFS) {
+                    state = State.OPEN
+                } else if (--holdSamplesRemaining <= 0) {
+                    state = State.RELEASING
+                }
+            }
+        }
+    }
+
+    fun nextGain(): Double {
+        val target = if (isOpen) 1.0 else FLOOR
+        val coeff = if (target > gain) attackCoeff else releaseCoeff
+        gain += (target - gain) * coeff
+        if (state == State.RELEASING && gain <= FLOOR + 0.001) {
+            gain = FLOOR
+            state = State.CLOSED
+        }
+        return gain
+    }
+
+    fun process(sample: Double): Double {
+        observe(sample)
+        return sample * nextGain()
+    }
+
+    fun reset() {
+        state = State.CLOSED
+        gain = FLOOR
+        levelDb = -120.0
+        envelope = 0.0
+        holdSamplesRemaining = 0
+    }
+
+    companion object {
+        const val OPEN_DBFS = -42.0
+        const val CLOSE_DBFS = -48.0
+        const val ATTACK_MS = 2.0
+        const val HOLD_MS = 100.0
+        const val RELEASE_MS = 180.0
+        const val FLOOR = 0.03 // ≈ -30 dB closed-gate floor
+        private const val ENVELOPE_DECAY_MS = 10.0
+    }
+}
+
+/**
+ * De-esser for the 5.5-7.5 kHz sibilance band.
+ *
+ * A constant-peak-gain RBJ band-pass (centre 6.5 kHz, Q 1.1) extracts
+ * the sibilance band; its envelope drives a dynamic subtraction of that
+ * same band signal, so reduction is ~0 dB at 500 Hz, 3-6 dB across
+ * 5.5-7.5 kHz when sibilance is loud, and never more than -6 dB.
+ * Reduction only engages above a -24 dBFS band level, so normal speech
+ * brightness is untouched.
+ */
+internal class DeEsser(private val sampleRate: Int) {
+    // RBJ band-pass coefficients (constant 0 dB peak gain), normalised.
+    private val b0: Double
+    private val b2: Double
+    private val a1: Double
+    private val a2: Double
+
+    private var x1 = 0.0
+    private var x2 = 0.0
+    private var y1 = 0.0
+    private var y2 = 0.0
+    private var bandEnvelope = 0.0
+    private var reduction = 0.0 // linear subtraction factor, 0..~0.499
+
+    /** Current gain reduction in dB at band centre (<= 0, >= -6). */
+    val reductionDb: Double
+        get() = if (reduction <= 0.0) 0.0 else linearToDb(1.0 - reduction)
+
+    private val envelopeAttack = envelopeCoeff(1.0, sampleRate)
+    private val envelopeRelease = envelopeCoeff(60.0, sampleRate)
+    private val reductionAttack = smoothingCoeff(2.0, sampleRate)
+    private val reductionRelease = smoothingCoeff(80.0, sampleRate)
+
+    init {
+        val w = 2.0 * PI * CENTER_HZ / sampleRate
+        val alpha = sin(w) / (2.0 * Q)
+        val norm = 1.0 + alpha
+        b0 = alpha / norm
+        b2 = -alpha / norm
+        a1 = -2.0 * cos(w) / norm
+        a2 = (1.0 - alpha) / norm
+    }
+
+    fun process(sample: Double, amount: Double = 1.0): Double {
+        val x = if (sample.isFinite()) sample else 0.0
+        val band = b0 * x + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1; x1 = x
+        y2 = y1; y1 = band
+        val magnitude = kotlin.math.abs(band)
+        val envCoeff = if (magnitude > bandEnvelope) envelopeAttack else envelopeRelease
+        bandEnvelope += (magnitude - bandEnvelope) * envCoeff
+        val excessDb = linearToDb(bandEnvelope) - THRESHOLD_DBFS
+        val targetDb = (excessDb * SLOPE).coerceIn(0.0, MAX_REDUCTION_DB)
+        val target = 1.0 - dbToLinear(-targetDb)
+        val coeff = if (target > reduction) reductionAttack else reductionRelease
+        reduction += (target - reduction) * coeff
+        val applied = reduction * amount.coerceIn(0.0, 1.0)
+        return x - applied * band
+    }
+
+    fun reset() {
+        x1 = 0.0; x2 = 0.0; y1 = 0.0; y2 = 0.0
+        bandEnvelope = 0.0
+        reduction = 0.0
+    }
+
+    companion object {
+        const val CENTER_HZ = 6_500.0
+        const val Q = 1.1
+        const val THRESHOLD_DBFS = -24.0
+        const val MAX_REDUCTION_DB = 6.0
+        private const val SLOPE = 0.3
+    }
+}
+
+/**
+ * 3:1 compressor (threshold -18 dBFS, attack 15 ms, release 120 ms
+ * gain smoothing over a peak-hold detector, no makeup gain) followed by a brickwall limiter.
+ *
+ * The limiter is exactly linear below the -1 dBFS ceiling (0.891) and
+ * clamps at the ceiling above it, so the output can never exceed
+ * -1 dBFS; the compressor ahead of it means the clamp only ever catches
+ * fast transients, not sustained signal. This replaces the old 0.82-knee
+ * soft limiter whose asymptote was 0 dBFS.
+ */
+internal class VoiceCompressorLimiter(private val sampleRate: Int) {
+    private var envelope = 0.0
+
+    /** Current compressor gain reduction in dB (<= 0). */
+    var gainReductionDb: Double = 0.0
+        private set
+
+    // Peak-hold detector (fast decay) + smoothed gain reduction: an
+    // envelope smoothed with the 15 ms attack under-reads sine peaks by
+    // >1 dB, so the static curve would never match the stated ratio.
+    // Here attack/release are the gain-reduction smoothing times
+    // (~95% of target in ATTACK_MS / RELEASE_MS).
+    private val detectorDecay = exp(-1.0 / (DETECTOR_DECAY_MS / 1000.0 * sampleRate))
+    private val attackCoeff = smoothingCoeff(ATTACK_MS, sampleRate)
+    private val releaseCoeff = smoothingCoeff(RELEASE_MS, sampleRate)
+
+    fun process(sample: Double, amount: Double = 1.0): Double {
+        val x = if (sample.isFinite()) sample else 0.0
+        envelope = max(kotlin.math.abs(x), envelope * detectorDecay)
+        val envelopeDb = linearToDb(envelope)
+        val targetGrDb = if (envelopeDb > THRESHOLD_DBFS) {
+            -(envelopeDb - THRESHOLD_DBFS) * (1.0 - 1.0 / RATIO)
+        } else {
+            0.0
+        }
+        val coeff = if (targetGrDb < gainReductionDb) attackCoeff else releaseCoeff
+        gainReductionDb += (targetGrDb - gainReductionDb) * coeff
+        val compressed = x * dbToLinear(gainReductionDb * amount.coerceIn(0.0, 1.0))
+        return compressed.coerceIn(-CEILING, CEILING)
+    }
+
+    fun reset() {
+        envelope = 0.0
+        gainReductionDb = 0.0
+    }
+
+    companion object {
+        const val THRESHOLD_DBFS = -18.0
+        const val RATIO = 3.0
+        const val ATTACK_MS = 15.0
+        const val RELEASE_MS = 120.0
+        const val CEILING_DBFS = -1.0
+        val CEILING: Double = dbToLinear(CEILING_DBFS) // 0.8912509…
+        private const val DETECTOR_DECAY_MS = 30.0
     }
 }
 
@@ -423,7 +710,13 @@ data class VoicePreset(
             VoicePreset("Young Boy", 5.0, 1.13, 0.25),
             VoicePreset("Young Girl", 6.0, 1.18, 0.35),
             VoicePreset("Aged Man", -2.0, 0.90, -0.55, tremorDepth = 0.05),
-            VoicePreset("Aged Woman", 2.0, 0.95, -0.5, tremorDepth = 0.05)
+            VoicePreset("Aged Woman", 2.0, 0.95, -0.5, tremorDepth = 0.05),
+            // Warm/Bright: moderate pitch + matching independent formant.
+            VoicePreset("Warm", -4.0, 0.88, -0.15),
+            VoicePreset("Bright", 4.0, 1.12, 0.3),
+            // Radio: near-natural pitch (+0.5 st lift) with strong presence
+            // brightness; the de-esser/compressor keep it from going harsh.
+            VoicePreset("Radio", 0.5, 1.02, 0.65)
         )
     }
 }

@@ -476,7 +476,7 @@ class MainActivity : ComponentActivity() {
             .getString(PREF_VOICE_PRESET, null)
         selectedVoicePreset = VoicePreset.ALL.firstOrNull { it.name == savedPreset }
             ?: VoicePreset.ALL[0]
-        // All eight presets visible at once in two wrapped rows — no
+        // All eleven presets visible at once in two wrapped rows — no
         // hidden horizontal scrolling in a settings sheet.
         val presetRows = findViewById<LinearLayout>(R.id.voicePresetRows)
         val density = resources.displayMetrics.density
@@ -1254,7 +1254,7 @@ class MainActivity : ComponentActivity() {
             for (ox in 0 until outW) {
                 val normX = left + (ox.toFloat() / outW) * (right - left)
                 val confidence = HairSegmenter.sample(mask, normX, normY)
-                var alpha = hairConfidenceAlpha(confidence) * 0.95f
+                var alpha = hairSoftAlpha(confidence)
                 val sideDistance = kotlin.math.abs(normX - centreX) / faceW
                 val belowForehead = (normY - foreheadY) / faceH
                 val interiorFade = when {

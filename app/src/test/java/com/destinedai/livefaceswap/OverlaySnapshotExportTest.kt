@@ -196,6 +196,7 @@ class OverlaySnapshotExportTest {
                 var interiorCount = 0
                 for (i in 0 until FaceMesh.VERTEX_COUNT) {
                     if (i in innerLips) continue // cutout collar, alpha 0 by design
+                    if (i in EYE_INTERIOR_LANDMARKS) continue // v1.4.9 catchlight alpha 0.75 by design
                     val ex = (snapshot.vertices[i * 2] - 0.5f) / 0.315f
                     val ey = (snapshot.vertices[i * 2 + 1] - 0.5f) / 0.40f
                     if (ex * ex + ey * ey < 0.64f) {

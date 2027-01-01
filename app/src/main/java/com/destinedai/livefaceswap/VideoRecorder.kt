@@ -330,8 +330,9 @@ class VideoRecorder(
                     )
                     var ptsUs = (frameTimeNs - startTimeNs) / 1000L
                     if (!frameDue) ptsUs = (nowNs - startTimeNs) / 1000L
-                    if (ptsUs <= lastVideoPtsUs) ptsUs = lastVideoPtsUs + 1000L
-                    if (ptsUs < 0) ptsUs = 0
+                    // v1.4.9 PTS guardrail: monotonic, bounded step
+                    // (thermal step-down must not jitter cadence).
+                    ptsUs = guardedPtsUs(ptsUs, lastVideoPtsUs)
                     lastVideoPtsUs = ptsUs
                     EGLExt.eglPresentationTimeANDROID(
                         egl.display, egl.surface, ptsUs * 1000L

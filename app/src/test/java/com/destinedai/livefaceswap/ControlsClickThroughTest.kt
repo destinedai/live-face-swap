@@ -134,7 +134,7 @@ class ControlsClickThroughTest {
 
                 // Every preset chip selects and persists.
                 val presetChips = chips(activity)
-                assertEquals(8, presetChips.size)
+                assertEquals(11, presetChips.size)
                 val prefs = activity.getSharedPreferences(
                     "live_face_swap", Context.MODE_PRIVATE
                 )

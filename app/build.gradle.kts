@@ -16,8 +16,8 @@ android {
         applicationId = "com.destinedai.livefaceswap"
         minSdk = 26
         targetSdk = 35
-        versionCode = 14
-        versionName = "1.4.8"
+        versionCode = 15
+        versionName = "1.4.9"
 
         // MediaPipe ships native libraries for these ABIs. Restricting to them
         // keeps the APK as small as possible without losing real devices.
@@ -297,3 +297,67 @@ val downloadFaceModel by tasks.registering {
 tasks.named("preBuild") { dependsOn(downloadFaceModel) }
 
 
+
+/**
+ * Hair segmenter model (781,618 bytes, Apache-2.0), downloaded from
+ * Google's official MediaPipe storage and SHA-256 verified. Hash
+ * computed from the official artifact download 2027-01-01 and
+ * cross-checked against published size; mismatch fails the build.
+ */
+val hairModelFile = layout.projectDirectory.file("src/main/assets/hair_segmenter.tflite")
+val hairModelSha256 = "2628cf3ce5f695f604cbea2841e00befcaa3624bf80caf3664bef2656d59bf84"
+val downloadHairModel by tasks.registering {
+    description = "Downloads and checksum-verifies the hair segmenter model into assets."
+    outputs.file(hairModelFile)
+    onlyIf {
+        val file = hairModelFile.asFile
+        !file.exists() || sha256(file) != hairModelSha256
+    }
+    doLast {
+        val target = hairModelFile.asFile
+        target.parentFile.mkdirs()
+        val url = URL(
+            "https://storage.googleapis.com/mediapipe-models/image_segmenter/" +
+                "hair_segmenter/float32/1/hair_segmenter.tflite"
+        )
+        val temp = File(target.parentFile, target.name + ".tmp")
+        var lastFailure: Exception? = null
+        var downloaded = false
+        for (attempt in 1..3) {
+            try {
+                val connection = url.openConnection().apply {
+                    connectTimeout = 30_000
+                    readTimeout = 60_000
+                }
+                connection.getInputStream().use { input ->
+                    temp.outputStream().use { output -> input.copyTo(output) }
+                }
+                val actual = sha256(temp)
+                if (actual != hairModelSha256) {
+                    temp.delete()
+                    throw GradleException(
+                        "Hair model checksum mismatch: expected " +
+                            "$hairModelSha256, got $actual"
+                    )
+                }
+                downloaded = true
+                break
+            } catch (failure: Exception) {
+                lastFailure = failure
+                temp.delete()
+                if (attempt < 3) Thread.sleep(2_000L * attempt)
+            }
+        }
+        if (!downloaded) {
+            throw GradleException(
+                "Hair model download failed after 3 attempts: ${lastFailure?.message}",
+                lastFailure
+            )
+        }
+        if (!temp.renameTo(target)) {
+            temp.copyTo(target, overwrite = true)
+            temp.delete()
+        }
+    }
+}
+tasks.named("preBuild") { dependsOn(downloadHairModel) }

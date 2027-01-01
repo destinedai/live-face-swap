@@ -231,6 +231,11 @@ class FaceSwapOverlayView @JvmOverloads constructor(
     private var grainShader: BitmapShader? = null
     private val grainMatrix = Matrix()
     private val blinkCorrection = FloatArray(2)
+    // v1.4.9 flawless state.
+    private val trackHold = TrackHoldTracker()
+    private val hairAlphaEma = HairAlphaEma()
+    private var occlusionSmoother: OcclusionGridSmoother? = null
+    private var noiseStdValue = 0f
     private var smoothedBlinkL = 0f
     private var smoothedBlinkR = 0f
     private val aoPaint = Paint().apply {
@@ -368,6 +373,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             hasTarget = false
             presence.reset()
             occlusion.reset()
+            trackHold.reset()
+            hairAlphaEma.reset()
+            occlusionSmoother?.reset()
             hairSway.reset()
             yawSmoother.reset()
             discrepancyAlphas = null
@@ -405,6 +413,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 // Face left the frame (phone dropped/tilted down, turned away…).
                 // Fade out immediately — never leave a frozen mask behind.
                 presence.onFaceLost(now)
+                trackHold.advance(now) // angle hold: never vanish on turn
                 if (presence.isFullyHidden) {
                     hasTarget = false
                     // The recorder must not keep drawing the last mesh over
@@ -425,6 +434,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 poseMagnitudesFromMatrix(transformMatrix)
             ))
             val reacquired = presence.onFaceSeen(now)
+            trackHold.onSeen(now, headPose.yawDeg, headPose.pitchDeg)
 
             val count = min(FaceMesh.VERTEX_COUNT, landmarks.size / 2)
             // Centroid of the incoming face, to detect teleports (phone whipped
@@ -523,7 +533,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         // Never remove a facial side: even at strong profile the swap stays
         // present (softened), because the user explicitly requires the full
         // face at side angles. Only a gentle softening, never a cut.
-        targetPoseAlpha = poseAlphaForYaw(yawAmount)
+        targetPoseAlpha = poseAlphaPersistent(yawAmount, abs(headPose.pitchDeg) / 35f)
     }
 
     private fun signedArea(
@@ -626,6 +636,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         synchronized(stateLock) {
             val target = directionalGradient(leftLum, rightLum)
             lightGradient += (target - lightGradient) * 0.20f
+            noiseStdValue = noiseStd
             val g = grainAmount(noiseStd)
             grainValue += (g - grainValue) * 0.20f
         }
@@ -667,15 +678,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             }
             val dilated = FloatArray(cols * rows)
             dilateAlphaGrid(raw, cols, rows, dilated)
-            val prev = discrepancyAlphas
-            if (prev != null && prev.size == dilated.size &&
+            // v1.4.9 hand composite: fast attack (hand wins at once),
+            // slower release, 2-3 frame temporal smoothing, no flicker.
+            val smoother = occlusionSmoother?.takeIf {
                 discrepancyCols == cols && discrepancyRows == rows
-            ) {
-                // Temporal smoothing: discrepancy alpha glides, no flicker.
-                for (i in dilated.indices) {
-                    dilated[i] = prev[i] + (dilated[i] - prev[i]) * 0.45f
-                }
-            }
+            } ?: OcclusionGridSmoother(cols * rows).also { occlusionSmoother = it }
+            val smoothedGrid = FloatArray(cols * rows)
+            smoother.update(dilated, smoothedGrid)
+            System.arraycopy(smoothedGrid, 0, dilated, 0, dilated.size)
             discrepancyAlphas = dilated
             discrepancyCols = cols
             discrepancyRows = rows
@@ -706,7 +716,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             // v1.4.8 Reinhard in Lab (kL 0.3, ka/kb 0.65, std ratio
             // clamped 0.65..1.45), skin-only stats sampled every
             // 3 frames from a downsampled crop.
-            reinhardLabTransfer(src, live, transferScratch)
+            reinhardLabTransferV149(src, live, transferScratch) // DeltaE<2 target
             val raw = transferScratch
             // Highlight roll-off per channel (forehead washout guard).
             val rr = highlightRolloff(raw[0], raw[1], src.meanR, src.stdR)
@@ -774,7 +784,10 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 synchronized(snapshotLock) { snapshotValid = false }
                 return
             }
-            val presenceAlpha = presence.advance(SystemClock.uptimeMillis())
+            val presenceAlpha = max(
+                presence.advance(SystemClock.uptimeMillis()),
+                trackHold.advance(SystemClock.uptimeMillis())
+            )
             if (presenceAlpha <= 0f) {
                 if (presence.isFullyHidden) hasTarget = false
                 synchronized(snapshotLock) { snapshotValid = false }
@@ -864,9 +877,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             val blinkL = blendshape(blendshapeValues, BS_EYE_BLINK_L)
             val blinkR = blendshape(blendshapeValues, BS_EYE_BLINK_R)
             smoothedBlinkL += (blinkL - smoothedBlinkL) *
-                blinkSmoothingAlpha(blinkL > smoothedBlinkL, drawDt)
+                blinkTimingAlpha(blinkL > smoothedBlinkL, drawDt)
             smoothedBlinkR += (blinkR - smoothedBlinkR) *
-                blinkSmoothingAlpha(blinkR > smoothedBlinkR, drawDt)
+                blinkTimingAlpha(blinkR > smoothedBlinkR, drawDt)
             blinkSymmetryCorrection(smoothedBlinkL, smoothedBlinkR, blinkCorrection)
             val eyeHeightPx = ovalRy * 0.10f
             val browScale = browWarpScale(
@@ -915,6 +928,10 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     sideSuppressionAlpha(ex0, headPose)
                 if (i in INNER_LIP_LANDMARKS) {
                     alphaF *= innerAlpha
+                } else if (i in EYE_INTERIOR_LANDMARKS) {
+                    // Catchlight preservation: live iris/catchlight
+                    // shows through 25% when open, lid full on blink.
+                    alphaF *= eyeInteriorAlpha(max(smoothedBlinkL, smoothedBlinkR))
                 } else if (disc != null && !isExpressionLandmark[i] && ratio0 > 0.30f) {
                     // Occlusion discrepancy (skin vertices only):
                     // hand/object deviation lowers alpha locally.
@@ -932,9 +949,17 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                         alphaF *= disc[gy * discrepancyCols + gx]
                     }
                 }
+                val headSpeed = hypot(headVelX, headVelY)
+                alphaF *= motionBlurAlphaScale(headSpeed)
                 baseAlphas[i] = alphaF.coerceIn(0f, 1f)
-                baseShades[i] = vertexShade(ex0, lightGradient)
-                val shade = (255f * baseShades[i]).coerceIn(0f, 255f)
+                // Rim/specular/shadow/neck/high-pass shade stack.
+                val hp = highPassWeight(ratio0, noiseStdValue)
+                baseShades[i] = (vertexShade(ex0, lightGradient) *
+                    rimShade(ex0, ey0, lightGradient) *
+                    shadowShade(ex0, lightGradient) *
+                    neckShade(ey0, yawAmount, lightGradient) *
+                    (1f + hp * 0.10f)).coerceIn(0.80f, 1.18f)
+                val shade = specularCap(255f * baseShades[i])
                 baseRgb[i * 3] = shade; baseRgb[i * 3 + 1] = shade; baseRgb[i * 3 + 2] = shade
             }
             // Border feather rings from the UNDISPLACED oval (v1.4.6
@@ -962,7 +987,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 var dy = oy - centroidY
                 val len = max(1f, hypot(dx, dy))
                 dx /= len; dy /= len
-                var extPx = featherWidthPx(iodPx, faceWidthPx, dy, yawAmount)
+                var extPx = featherWidthPx(iodPx, faceWidthPx, dy, yawAmount) *
+                    confidenceFeatherScale(presenceAlpha) *
+                    motionBlurFeatherScale(hypot(headVelX, headVelY))
                 if (dy < 0f) {
                     // Anti-float cap: forehead extension <=0.02 norm.
                     extPx = min(extPx, borderExtensionNorm(dy, yawAmount) * normToPx * 1.6f)
@@ -1140,6 +1167,8 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             // 1.5-4/255 matched to camera noise.
             drawPreviewGrain(canvas, centroidX, centroidY,
                 poseAlpha * presenceAlpha * occlusion.occlusionAlpha)
+            // Hand contact shadow over swap edge (depth cue, hand in front).
+            drawHandContactShadow(canvas, scale, offsetX, offsetY)
             // Dominant source texcoords for the recording snapshot
             // (from hysteresis-smoothed weights).
             var dominantOrdinal = SourceAngle.FRONT.ordinal
@@ -1161,6 +1190,31 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     }
                 }
             }
+        }
+    }
+
+    private val handShadowPaint = Paint().apply { isAntiAlias = true }
+    private fun drawHandContactShadow(
+        canvas: Canvas, scale: Float, offsetX: Float, offsetY: Float
+    ) {
+        val disc = discrepancyAlphas ?: return
+        if (discrepancyCols <= 0 || discrepancyRows <= 0) return
+        val rw = discrepancyRegion[2] - discrepancyRegion[0]
+        val rh = discrepancyRegion[3] - discrepancyRegion[1]
+        if (rw <= 0.01f || rh <= 0.01f) return
+        val cellW = rw * imageWidth * scale / discrepancyCols
+        val cellH = rh * imageHeight * scale / discrepancyRows
+        for (gy in 0 until discrepancyRows) for (gx in 0 until discrepancyCols) {
+            val shadow = handContactShadowAlpha(disc[gy * discrepancyCols + gx])
+            if (shadow <= 0.01f) continue
+            val x = (discrepancyRegion[0] + rw * gx / discrepancyCols) *
+                imageWidth * scale + offsetX
+            val y = (discrepancyRegion[1] + rh * gy / discrepancyRows) *
+                imageHeight * scale + offsetY
+            handShadowPaint.color = Color.argb(
+                (shadow * 255f).toInt().coerceIn(0, 255), 24, 16, 10
+            )
+            canvas.drawRect(x, y, x + cellW + 1f, y + cellH + 1f, handShadowPaint)
         }
     }
 
@@ -1254,7 +1308,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         if (!started) return
         aoPaint.strokeWidth = hairlineAoWidthPx(faceWidthPx)
         aoPaint.color = Color.argb(
-            (hairlineAoAlpha() * alpha * 255f).toInt().coerceIn(0, 255), 18, 10, 6
+            (hairlineAoAlphaModulated(abs(lightGradient) * 2f) * alpha * 255f).toInt().coerceIn(0, 255), 18, 10, 6
         )
         canvas.drawPath(aoPath, aoPaint)
     }
@@ -1325,14 +1379,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         )
         hairMatrix.postTranslate(centreX - hairWidthPx / 2f, centreY - hairHeightPx / 2f)
         hairMatrix.postRotate(hairSway.rollDeg, centreX, centreY)
-        hairPaint.alpha = (fringeAlpha(alpha) * 255f).toInt().coerceIn(0, 255)
+        hairPaint.alpha = (hairAlphaEma.update(fringeAlpha(alpha)) * 255f).toInt().coerceIn(0, 255)
         canvas.drawBitmap(hair, hairMatrix, hairPaint)
         hairCentreNormX = (centreX - offsetX) / (imageWidth * scale)
         hairCentreNormY = (centreY - offsetY) / (imageHeight * scale)
         hairWidthNorm = hairWidthPx / (imageWidth * scale)
         hairHeightNorm = hairHeightPx / (imageHeight * scale)
         hairRollSnapshot = hairSway.rollDeg
-        hairAlphaSnapshot = alpha
+        hairAlphaSnapshot = hairPaint.alpha / 255f
     }
 
     /**

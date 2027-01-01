@@ -223,6 +223,7 @@ const EXPRESSION = new Set([...INNER_LIPS,
 let landmarker, imageLandmarker, srcCanvas, srcLm, swapOn = true, recorder, chunks = [];
 let smoothed = null, lastVideoTime = -1, poseAlpha = 1, frameCount = 0;
 let presenceAlpha = 0, lastPaintMs = 0, lastDetectMs = 0, brightnessApplied = null;
+let lastSeenMs = 0; // v1.4.9 track hold 250ms + decay 150ms
 const FILTER_OK = (()=>{ try { const c=document.createElement("canvas").getContext("2d"); c.filter="blur(1px)"; return c.filter==="blur(1px)"; } catch(e){ return false; } })();
 let srcAvg = null, camAvg = null, srcStats = null, camStats = null;
 let hairCanvas = null, hairAnchor = null;
@@ -342,10 +343,14 @@ function paint(){
     })) : null;
   } catch(e) { found = null; }
   if (!found) {
-    // Fade out over ~130ms instead of vanishing in one frame; then forget.
-    presenceAlpha = Math.max(0, presenceAlpha - dtMs/160); // grace handled by lastSeen below
+    // v1.4.9 angle persistence: hold 250ms at full alpha (turn never
+    // makes swap vanish), then decay over 150ms (~5 frames).
+    const lostFor = nowMs - lastSeenMs;
+    presenceAlpha = !smoothed ? 0 : lostFor <= 250 ? 1 :
+      Math.max(0, 1 - (lostFor - 250) / 150);
     if (presenceAlpha <= 0 || !smoothed) { smoothed = null; poseAlpha = 1; return; }
   } else {
+    lastSeenMs = nowMs;
     presenceAlpha = 1; // frontal alpha exactly 1, no sawtooth (v1.4.6)
     if (!smoothed) {
       smoothed = found.map(p=>({x:p.x,y:p.y,z:p.z||0}));

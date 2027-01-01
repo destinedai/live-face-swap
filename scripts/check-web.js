@@ -58,6 +58,8 @@ check("v148 feather scaled by inter-ocular distance",
   html.includes("iodPx*0.24"));
 check("v148 colour stats every 3 frames alpha 0.20",
   html.includes("frameCount % 3 === 0") && html.includes("*0.20]"));
+check("v149 track hold 250ms decay 150ms",
+  html.includes("lostFor <= 250") && html.includes("(lostFor - 250) / 150"));
 check("v148 grain source-atop per-frame seed",
   html.includes("__grainCanvas") && html.includes("grainSeedWeb"));
 

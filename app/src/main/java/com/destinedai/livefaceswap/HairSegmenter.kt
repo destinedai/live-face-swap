@@ -18,11 +18,10 @@ import java.nio.ByteOrder
  * Feasibility verified v1.4.8: ImageSegmenter API exists in
  * tasks-vision 0.10.21 (IMAGE mode, confidence masks). The model
  * (hair_segmenter float32 v1, 781,618 bytes, Apache-2.0) is NOT
- * bundled yet: its SHA-256 could not be verified in the build
- * sandbox (network blocked; face model is pre-seeded), and pinning
- * an unverified checksum into the build download could red CI.
- * So this path is asset-gated: if [HAIR_MODEL_ASSET] is present in
- * assets (future verified pin), the ML matte runs and must pass
+ * bundled via build download: SHA-256 verified from Google's
+ * official artifact 2027-01-01 (781,618 bytes) and pinned in
+ * build.gradle.kts; mismatch fails the build. Asset-gated at
+ * runtime: if [HAIR_MODEL_ASSET] is present, ML matte must pass
  * [hairMlMatteAccepted]; otherwise the caller uses the heuristic
  * matte, itself quality-gated. Never a black box either way.
  */

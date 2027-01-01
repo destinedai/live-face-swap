@@ -160,7 +160,7 @@ class ScreenshotMimicTest {
                 assertInsideScreen(activity, R.id.voiceSwitch, "voice switch")
                 assertInsideScreen(activity, R.id.recordVoiceButton, "record voice")
                 assertInsideScreen(activity, R.id.swapSwitch, "swap switch")
-                // All eight presets visible, no hidden scrolling.
+                // All eleven presets visible, no hidden scrolling.
                 val rows = activity.findViewById<android.widget.LinearLayout>(
                     R.id.voicePresetRows
                 )
@@ -168,7 +168,7 @@ class ScreenshotMimicTest {
                 for (i in 0 until rows.childCount) {
                     chips += (rows.getChildAt(i) as android.widget.LinearLayout).childCount
                 }
-                assertTrue("expected 8 voice presets, got $chips", chips == 8)
+                assertTrue("expected 11 voice presets, got $chips", chips == 11)
 
                 // Recording state, via the real chrome-morphing code path.
                 activity.findViewById<View>(R.id.settingsOverlay).visibility = View.GONE
