@@ -1,4 +1,6 @@
+import java.io.File
 import java.net.URL
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -14,8 +16,8 @@ android {
         applicationId = "com.destinedai.livefaceswap"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.4.0"
+        versionCode = 7
+        versionName = "1.4.1"
 
         // MediaPipe ships native libraries for these ABIs. Restricting to them
         // keeps the APK as small as possible without losing real devices.
@@ -136,8 +138,8 @@ val faceModelFile = layout.projectDirectory.file("src/main/assets/face_landmarke
 /** SHA-256 of the pinned MediaPipe float16 FaceLandmarker model. */
 val faceModelSha256 = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
 
-fun sha256(file: java.io.File): String {
-    val digest = java.security.MessageDigest.getInstance("SHA-256")
+fun sha256(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
     file.inputStream().use { input ->
         val buffer = ByteArray(64 * 1024)
         while (true) {
@@ -168,7 +170,7 @@ val downloadFaceModel by tasks.registering {
         logger.lifecycle("Downloading FaceLandmarker model to ${target.path} …")
         // Download to a temp file, verify, then atomically replace: an
         // interrupted download can never leave a truncated model bundled.
-        val temp = java.io.File(target.parentFile, target.name + ".tmp")
+        val temp = File(target.parentFile, target.name + ".tmp")
         val connection = url.openConnection().apply {
             connectTimeout = 30_000
             readTimeout = 60_000
