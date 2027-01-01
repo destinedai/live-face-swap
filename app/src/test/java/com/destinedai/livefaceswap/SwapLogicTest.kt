@@ -231,8 +231,8 @@ class StabilizationAndColourTest {
         assertTrue(tracker.occlusionAlpha > 0.95f)
         // Hand covers face: bbox collapses + jitter spikes.
         var occluded = false
-        repeat(6) {
-            occluded = tracker.onFrame(face(0.52f, 0.52f, 0.28f), 0.03f, 33L) || occluded
+        repeat(14) {
+            occluded = tracker.onFrame(face(0.52f, 0.52f, 0.28f), 0.04f, 33L) || occluded
         }
         assertTrue("hand signature occludes", occluded)
         assertTrue("alpha faded ${tracker.occlusionAlpha}", tracker.occlusionAlpha < 0.8f)
@@ -262,8 +262,12 @@ class StabilizationAndColourTest {
         for (r in floatArrayOf(0f, 0.5f, 0.85f, 0.93f)) {
             assertEquals(1f, featherAlpha(r, false, 0f), 0.001f)
         }
-        assertEquals(0f, featherAlpha(0.5f, true, 0f), 0f)
-        assertTrue(featherAlpha(0.96f, false, 0f) > 0.5f)
+        // v1.4.6: oval + diagonal cheek vertices opaque; feather outside.
+        assertEquals(1f, featherAlpha(0.5f, true, 0f), 0f)
+        assertEquals(1f, featherAlpha(1f, true, 0f), 0f)
+        assertEquals(1f, featherAlpha(0.99f, false, 0.5f), 0f)
+        assertTrue(featherAlpha(1.08f, false, 0f) in 0.1f..0.9f)
+        assertEquals(0f, featherAlpha(1.16f, false, 0f), 0f)
         // Recorder quad: bottom vertices sample larger v (lower rows).
         val q = glQuadTexCoords(floatArrayOf(0f, 0f, 1f, 1f))
         assertEquals(1f, q[1], 0.001f); assertEquals(0f, q[5], 0.001f)
@@ -302,5 +306,50 @@ class StabilizationAndColourTest {
         // Blacks not lifted into grey, whites not crushed.
         assertTrue(30f * t[0] + t[1] <= 55f)
         assertTrue(230f * t[0] + t[1] >= 200f)
+    }
+
+    @Test
+    fun `v146 combined alpha frontal exactly one and coverage expands`() {
+        // Frontal still: every multiplier 1 -> opaque, no fading/ghost.
+        assertEquals(1f, combinedSwapAlpha(1f, poseAlphaForYaw(0f), 1f, 1f), 0f)
+        assertEquals(1f, poseAlphaForYaw(0.5f), 0f)
+        assertTrue(poseAlphaForYaw(1f) >= 0.92f)
+        // Interior features undisplaced; oval pushed out for coverage.
+        assertEquals(1f, coverageDisplacement(0.2f, 0f), 0.001f)
+        assertTrue(coverageDisplacement(1f, 0f) > 1.04f)
+        assertTrue(borderExpansion(0f) > coverageDisplacement(1f, 0f))
+        // Mouth: talking/closed never culls (no grey hole); wide open does.
+        assertFalse(mouthInteriorShouldCull(0.16f))
+        assertFalse(mouthInteriorShouldCull(0.30f))
+        assertTrue(mouthInteriorShouldCull(0.40f))
+    }
+
+    @Test
+    fun `v146 motion prediction cancels lag bounded`() {
+        val count = 468
+        val raw = FloatArray(count * 2) { 0.5f }
+        val out = FloatArray(count * 2) { 0.5f }
+        val stab = LandmarkStabilizer(count)
+        val expr = BooleanArray(count)
+        stab.reset(raw, count)
+        // Face moves right steadily 0.01/frame.
+        var x = 0.5f
+        repeat(12) {
+            x += 0.01f
+            for (i in 0 until count) raw[i * 2] = x
+            stab.stabilize(raw, out, count, 33L, expr)
+        }
+        val before = out[0]
+        stab.predict(out, count, 50L)
+        assertTrue("predicted ahead ${out[0]} > $before", out[0] > before + 0.002f)
+        assertTrue(out[0] - before <= LandmarkStabilizer.MAX_PREDICT + 0.001f)
+        // Rest: prediction does not shake a still face.
+        val raw2 = FloatArray(count * 2) { 0.5f }
+        val out2 = FloatArray(count * 2) { 0.5f }
+        val stab2 = LandmarkStabilizer(count)
+        stab2.reset(raw2, count)
+        repeat(10) { stab2.stabilize(raw2, out2, count, 33L, expr) }
+        stab2.predict(out2, count, 50L)
+        assertEquals(0.5f, out2[0], 0.001f)
     }
 }

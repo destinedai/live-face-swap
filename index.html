@@ -330,10 +330,10 @@ function paint(){
   } catch(e) { found = null; }
   if (!found) {
     // Fade out over ~130ms instead of vanishing in one frame; then forget.
-    presenceAlpha = Math.max(0, presenceAlpha - dtMs/130);
+    presenceAlpha = Math.max(0, presenceAlpha - dtMs/160); // grace handled by lastSeen below
     if (presenceAlpha <= 0 || !smoothed) { smoothed = null; poseAlpha = 1; return; }
   } else {
-    presenceAlpha = Math.min(1, Math.max(0.85, presenceAlpha) + dtMs/70);
+    presenceAlpha = 1; // frontal alpha exactly 1, no sawtooth (v1.4.6)
     if (!smoothed) {
       smoothed = found.map(p=>({x:p.x,y:p.y}));
       resetEuro(found);
@@ -350,12 +350,12 @@ function paint(){
       const areaJump=occlusion.lastArea>0?Math.abs(area-occlusion.lastArea)/occlusion.lastArea:0;
       const areaDev=occlusion.baseArea>0?Math.abs(area-occlusion.baseArea)/occlusion.baseArea:0;
       occlusion.lastArea=area;
-      const suspect=(areaJump>0.45&&jitter>0.018)||(areaDev>0.45&&jitter>0.018);
+      const suspect=(areaJump>0.65&&jitter>0.030)||(areaDev>0.65&&jitter>0.030);
       if(suspect){occlusion.suspect++;occlusion.clean=0;}
       else{occlusion.clean++; if(occlusion.clean>=3)occlusion.suspect=0;
         occlusion.baseArea=occlusion.baseArea<=0?area:occlusion.baseArea+(area-occlusion.baseArea)*0.08;}
-      if(occlusion.suspect>=45){occlusion.suspect=0;occlusion.baseArea=area;} const occluded=occlusion.suspect>=3;
-      occlusion.alpha += ((occluded?0.45:1)-occlusion.alpha)*dtAlpha(occluded?0.35:0.30,dtMs);
+      if(occlusion.suspect>=45){occlusion.suspect=0;occlusion.baseArea=area;} const occluded=occlusion.suspect>=5;
+      occlusion.alpha += ((occluded?0.75:1)-occlusion.alpha)*dtAlpha(occluded?0.35:0.30,dtMs);
       if (!occluded) {
         // One Euro: locked still at rest, instant on head shake.
         for (let i=0;i<found.length;i++){
@@ -366,6 +366,16 @@ function paint(){
           if(Math.abs(ny-smoothed[i].y)<0.0006&&Math.abs(fy.dxHat)<0.02)ny=smoothed[i].y;
           smoothed[i].x=nx; smoothed[i].y=ny;
         }
+        // Motion prediction to display time (ghost-double fix).
+        const horizon=Math.min(60,dtMs*0.9)/1000;
+        for (let i=0;i<found.length;i++){
+          const fx=EXPRESSION.has(i)?euroExprX[i]:euroX[i];
+          const fy=EXPRESSION.has(i)?euroExprY[i]:euroY[i];
+          const dx=Math.max(-0.035,Math.min(0.035,fx.dxHat*horizon));
+          const dy=Math.max(-0.035,Math.min(0.035,fy.dxHat*horizon));
+          if(Math.abs(dx)>0.0008)smoothed[i].x+=dx;
+          if(Math.abs(dy)>0.0008)smoothed[i].y+=dy;
+        }
       }
     }
   }
@@ -375,7 +385,7 @@ function paint(){
   const span = target[454].x - target[234].x;
   const yaw = Math.abs(span) > 1e-4
     ? Math.min(1, Math.abs(((target[1].x - target[234].x) / span - 0.5) * 2)) : 0;
-  const targetAlpha = yaw <= 0.78 ? 1 : yaw >= 1 ? 0.78 : 1 - 0.22 * (yaw - 0.78) / 0.22; // never remove a side
+  const targetAlpha = yaw <= 0.85 ? 1 : 1 - (yaw-0.85)/0.15*0.08; // never remove/fade a side
   if (typeof firstFrame !== "undefined" && firstFrame) poseAlpha = targetAlpha;
   else poseAlpha += (targetAlpha - poseAlpha) * dtAlpha(0.25, dtMs);
   const drawAlpha = poseAlpha * presenceAlpha * occlusion.alpha;
@@ -450,7 +460,7 @@ function paint(){
   // Mouth hole only when the mouth is actually open, feathered if possible.
   const mouthOpen = Math.abs(target[13].y - target[14].y) * h;
   const faceH = Math.abs(target[152].y - target[10].y) * h;
-  if (mouthOpen > Math.max(3, faceH*0.012)) {
+  if (mouthOpen > faceH*0.09) { // wide-open only; else source mouth texture fills (no grey hole)
     warpCtx.globalCompositeOperation = "destination-out";
     warpCtx.setTransform(1,0,0,1,0,0);
     if (FILTER_OK) warpCtx.filter = "blur(2px)";
@@ -468,7 +478,7 @@ function paint(){
   const cxO = ovalPts.reduce((a,p)=>a+p.x,0)/ovalPts.length;
   const cyO = ovalPts.reduce((a,p)=>a+p.y,0)/ovalPts.length;
   const faceW = Math.abs(target[454].x-target[234].x)*w;
-  const blurPx = Math.max(4, Math.min(28, faceW*(0.035+yaw*0.05)));
+  const blurPx = Math.max(4, Math.min(22, faceW*(0.028+yaw*0.03)));
   maskCtx.setTransform(1,0,0,1,0,0);
   maskCtx.clearRect(0,0,w,h);
   maskCtx.fillStyle = "#fff";
@@ -482,7 +492,7 @@ function paint(){
   };
   if (FILTER_OK) {
     maskCtx.filter = `blur(${Math.round(blurPx)}px)`;
-    drawOval(0.97);
+    drawOval(1.05); // feather OUTSIDE oval, full opaque coverage (v1.4.6)
     maskCtx.filter = "none";
   } else {
     for (let layer=5; layer>=1; layer--) {
@@ -490,7 +500,7 @@ function paint(){
       drawOval(0.90 + layer*0.018);
     }
     maskCtx.globalAlpha = 1;
-    drawOval(0.94);
+    drawOval(1.02);
   }
   warpCtx.globalCompositeOperation = "destination-in";
   warpCtx.setTransform(1,0,0,1,0,0);

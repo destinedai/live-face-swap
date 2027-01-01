@@ -296,8 +296,8 @@ fun triangleShouldDrawV2(
  * at rest and step-response lag are asserted numerically.
  */
 class OneEuroFilter(
-    private val minCutoffHz: Float = 1.4f,
-    private val beta: Float = 1.6f,
+    private val minCutoffHz: Float = 1.9f,
+    private val beta: Float = 2.6f,
     private val dCutoffHz: Float = 1.0f
 ) {
     private var xHat = 0f
@@ -350,6 +350,7 @@ class LandmarkStabilizer(vertexCount: Int) {
     private val exprX = Array(vertexCount) { OneEuroFilter(minCutoffHz = 2.6f, beta = 0.9f) }
     private val exprY = Array(vertexCount) { OneEuroFilter(minCutoffHz = 2.6f, beta = 0.9f) }
     private var initialized = false
+    private var lastExpression: BooleanArray? = null
 
     fun reset(landmarks: FloatArray, count: Int) {
         for (i in 0 until count) {
@@ -373,6 +374,7 @@ class LandmarkStabilizer(vertexCount: Int) {
         dtMs: Long,
         isExpression: BooleanArray
     ): Float {
+        lastExpression = isExpression
         if (!initialized) {
             reset(raw, count)
             System.arraycopy(raw, 0, out, 0, count * 2)
@@ -399,7 +401,35 @@ class LandmarkStabilizer(vertexCount: Int) {
         return if (count > 0) movement / count else 0f
     }
 
+    /**
+     * Motion prediction: extrapolate stabilized landmarks to display time
+     * using each filter's velocity estimate, cancelling inference+filter
+     * lag that showed as a ghost double face at close range (v1.4.5 video
+     * 1-3s). Displacement clamped so a velocity spike cannot throw the mesh.
+     */
+    fun predict(out: FloatArray, count: Int, horizonMs: Long) {
+        if (!initialized || horizonMs <= 0L) return
+        val h = horizonMs.coerceIn(0L, 70L) / 1000f
+        for (i in 0 until count) {
+            val dx = ((if (isExpressionIndex(i)) exprX[i].velocity else filtersX[i].velocity) * h)
+                .coerceIn(-MAX_PREDICT, MAX_PREDICT)
+            val dy = ((if (isExpressionIndex(i)) exprY[i].velocity else filtersY[i].velocity) * h)
+                .coerceIn(-MAX_PREDICT, MAX_PREDICT)
+            // Only predict genuine motion; rest stays locked (no shake).
+            if (kotlin.math.abs(dx) > PREDICT_DEADBAND) out[i * 2] += dx
+            if (kotlin.math.abs(dy) > PREDICT_DEADBAND) out[i * 2 + 1] += dy
+        }
+    }
+
+    private fun isExpressionIndex(i: Int): Boolean = lastExpression?.getOrNull(i) ?: (i in EXPRESSION_INDICES)
+
     companion object {
+        const val MAX_PREDICT = 0.035f
+        const val PREDICT_DEADBAND = 0.0008f
+        private val EXPRESSION_INDICES: Set<Int> = setOf(
+            61,185,40,39,37,0,267,269,270,409,291,375,321,405,314,17,84,181,91,146,
+            78,191,80,81,82,13,312,311,310,415,308,324,318,402,317,14,87,178,88,95
+        )
         /** Normalised-coordinate deadband (~0.4px on a 720px-wide preview). */
         const val DEADBAND = 0.0006f
         const val DEADBAND_VELOCITY = 0.02f
@@ -481,9 +511,9 @@ class OcclusionTracker {
         // Stricter than v1.4.4: genuine head motion / moving closer read as
         // jitter-vs-smoothed and locked alpha at 0.25 (ghost face). Only a
         // strong, sustained signature counts as a hand now.
-        val suspect = (areaJump > 0.45f && meanJitter > 0.018f) ||
-            (areaDeviation > 0.45f && meanJitter > 0.018f) ||
-            (centroidJump > 0.20f && meanJitter > 0.028f)
+        val suspect = (areaJump > 0.65f && meanJitter > 0.030f) ||
+            (areaDeviation > 0.65f && meanJitter > 0.030f) ||
+            (centroidJump > 0.28f && meanJitter > 0.045f)
         if (suspect) {
             suspectFrames++
             cleanFrames = 0
@@ -500,8 +530,8 @@ class OcclusionTracker {
             suspectFrames = 0
             baselineBboxArea = area
         }
-        val occluded = suspectFrames >= 3
-        val target = if (occluded) 0.45f else 1f
+        val occluded = suspectFrames >= 5
+        val target = if (occluded) 0.75f else 1f
         val step = smoothingAlpha(if (occluded) 0.35f else 0.30f, dtMs)
         occlusionAlpha += (target - occlusionAlpha) * step
         return occluded
@@ -563,19 +593,54 @@ class HairSway(
 }
 
 /**
- * Feather alpha for a vertex at elliptical [ratio] (0 centre, 1 oval edge).
- * Interior (ratio <= 0.93 frontal) is exactly opaque — v1.4.4 feathered
- * from 0.84, leaving a wide semi-transparent perimeter (ghost face).
- * Oval vertices are always transparent so the join has no hard edge.
+ * Feather alpha v3 (v1.4.6). The v1.4.5 elliptical feather made diagonal
+ * cheek/jaw/forehead vertices transparent (ellipse ratio >0.93 inside the
+ * real oval polygon) and oval vertices alpha 0 shrank opaque coverage —
+ * the cheek seam / patch / "half face" in his video. Now every mesh vertex
+ * including the oval is opaque; feathering happens in a synthetic border
+ * ring OUTSIDE the oval (ratio >1), so coverage is full and the join blends
+ * over hair/background instead of cutting into the face.
  */
 fun featherAlpha(ratio: Float, isOval: Boolean, yawAmount: Float): Float {
-    if (isOval) return 0f
-    val start = 0.93f - yawAmount.coerceIn(0f, 1f) * 0.05f
-    if (ratio <= start) return 1f
-    if (ratio >= 1f) return 0f
-    val t = (1f - ratio) / (1f - start)
-    return Math.pow(t.toDouble(), 0.65).toFloat().coerceIn(0f, 1f)
+    if (ratio <= 1f) return 1f
+    val border = borderExpansion(yawAmount)
+    if (ratio >= border) return 0f
+    val t = (border - ratio) / (border - 1f)
+    return Math.pow(t.toDouble(), 0.8).toFloat().coerceIn(0f, 1f)
 }
+
+/** Border-ring expansion beyond the oval: wider frontal, tighter profile. */
+fun borderExpansion(yawAmount: Float): Float =
+    1.16f - yawAmount.coerceIn(0f, 1f) * 0.07f
+
+/**
+ * Coverage displacement: outer vertices pushed outward with a smooth
+ * falloff (interior features untouched, so eyes/nose/mouth never offset),
+ * expanding opaque coverage past the oval onto cheek/jaw/forehead edge.
+ */
+fun coverageDisplacement(ratio: Float, yawAmount: Float): Float {
+    val t = ((ratio - 0.55f) / 0.45f).coerceIn(0f, 1f)
+    val smooth = t * t * (3f - 2f * t)
+    val amount = 0.055f - yawAmount.coerceIn(0f, 1f) * 0.03f
+    return 1f + amount * smooth
+}
+
+/** Combined swap alpha. Frontal still face must be exactly 1.0 (tested). */
+fun combinedSwapAlpha(
+    feather: Float, pose: Float, presence: Float, occlusion: Float
+): Float = (feather * pose * presence * occlusion).coerceIn(0f, 1f)
+
+/** Pose alpha: never remove/fade a side (user requirement). */
+fun poseAlphaForYaw(yawAmount: Float): Float =
+    if (yawAmount <= 0.85f) 1f else 1f - (yawAmount - 0.85f) / 0.15f * 0.08f
+
+/**
+ * Mouth interior culling only for a genuinely wide-open mouth (real teeth
+ * show). v1.4.5 threshold 0.16 culled at talking/closed mouths, leaving a
+ * grey hole. Below this, source mouth texture fills the interior.
+ */
+const val MOUTH_CULL_OPENNESS = 0.34f
+fun mouthInteriorShouldCull(openness: Float): Boolean = openness > MOUTH_CULL_OPENNESS
 
 /**
  * GL texture coordinates for the recorder camera quad (BL, BR, TL, TR).

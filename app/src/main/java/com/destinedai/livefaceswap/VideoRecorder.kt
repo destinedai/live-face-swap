@@ -631,16 +631,16 @@ class VideoRecorder(
         )
 
         private val meshPositions: FloatBuffer =
-            ByteBuffer.allocateDirect(FaceMesh.VERTEX_COUNT * 2 * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 36) * 2 * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshTexCoords: FloatBuffer =
-            ByteBuffer.allocateDirect(FaceMesh.VERTEX_COUNT * 2 * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 36) * 2 * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshAlphas: FloatBuffer =
-            ByteBuffer.allocateDirect(FaceMesh.VERTEX_COUNT * 4)
+            ByteBuffer.allocateDirect((FaceMesh.VERTEX_COUNT + 36) * 4)
                 .order(ByteOrder.nativeOrder()).asFloatBuffer()
         private val meshIndices: ShortBuffer =
-            ByteBuffer.allocateDirect(FaceMesh.TRIANGLES.size * 2)
+            ByteBuffer.allocateDirect((FaceMesh.TRIANGLES.size + 36 * 6) * 2)
                 .order(ByteOrder.nativeOrder()).asShortBuffer()
 
         init {

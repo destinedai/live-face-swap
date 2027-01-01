@@ -129,7 +129,7 @@ class MainActivityRobolectricTest {
 
                 // Face leaves the frame: after the fade, no mesh may remain
                 // (no frozen mask over the background).
-                repeat(30) {
+                repeat(90) {
                     // Robolectric's clock does not follow Thread.sleep.
                     org.robolectric.shadows.ShadowSystemClock.advanceBy(
                         java.time.Duration.ofMillis(16)

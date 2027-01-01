@@ -120,7 +120,7 @@ class OverlaySnapshotExportTest {
     }
 
     @Test
-    fun `snapshot has feathered edge mouth hole and clears on face lost`() {
+    fun `snapshot opaque oval border feather mouth filled and clears on face lost`() {
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
                 val overlay = activity.findViewById<FaceSwapOverlayView>(R.id.overlayView)
@@ -148,10 +148,13 @@ class OverlaySnapshotExportTest {
                 val snapshot = overlay.meshSnapshot()
                 assertNotNull(snapshot)
                 snapshot!!
-                // Feathering: centre opaque, oval edge faded.
-                assertTrue("centre alpha", snapshot.alphas[1] > 0.9f)
+                // v1.4.6: centre AND oval opaque; feather in border ring outside.
+                assertTrue("centre alpha", snapshot.alphas[1] > 0.99f)
                 val ovalAlphas = FaceMesh.FACE_OVAL.map { snapshot.alphas[it] }
-                assertTrue("edge feathered", ovalAlphas.max() < 0.6f)
+                assertTrue("oval opaque full coverage", ovalAlphas.min() > 0.99f)
+                val borderAlphas = (FaceMesh.VERTEX_COUNT until snapshot.alphas.size)
+                    .map { snapshot.alphas[it] }
+                assertTrue("border ring transparent", borderAlphas.max() < 0.01f)
                 // Mouth hole: no triangle fully inside the inner lips.
                 val innerLips = setOf(
                     78, 191, 80, 81, 82, 13, 312, 311, 310, 415,
@@ -164,7 +167,7 @@ class OverlaySnapshotExportTest {
                     val c = snapshot.indices[t + 2].toInt()
                     if (a in innerLips && b in innerLips && c in innerLips) mouthTriangles++
                 }
-                assertTrue("mouth interior unmeshed", mouthTriangles == 0)
+                assertTrue("mouth interior filled, no grey hole", mouthTriangles > 0)
                 assertTrue("mesh has triangles", snapshot.indices.size > 2000)
                 // No visible triangulation: every interior vertex (inside
                 // 80% of the face ellipse) must be fully opaque and
@@ -203,7 +206,7 @@ class OverlaySnapshotExportTest {
                 }
 
                 // Face lost (phone dropped): snapshot must clear, no mask left.
-                repeat(30) {
+                repeat(90) {
                     ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(16))
                     overlay.updateTarget(null, 0, 0)
                     onDraw.invoke(overlay, canvas)

@@ -60,10 +60,13 @@ class RecordingLogicTest {
         assertEquals(1f, tracker.alpha, 0.001f)
         // Phone dropped: face gone. After the short dropout grace the fade
         // must be well under way, and fully hidden shortly after.
+        // Anti-flicker grace (v1.4.6): brief dropouts never dip alpha.
         tracker.onFaceLost(400L)
         tracker.onFaceLost(520L)
-        assertTrue("alpha should be fading fast, was ${tracker.alpha}", tracker.alpha < 0.6f)
-        tracker.onFaceLost(700L)
+        assertEquals(1f, tracker.alpha, 0.001f)
+        tracker.onFaceLost(1100L)
+        assertTrue("alpha should be fading, was ${tracker.alpha}", tracker.alpha < 0.6f)
+        tracker.onFaceLost(1400L)
         assertEquals(0f, tracker.alpha, 0.001f)
         assertTrue(tracker.isFullyHidden)
     }
@@ -84,7 +87,7 @@ class RecordingLogicTest {
         tracker.onFaceSeen(0L)
         tracker.advance(300L)
         tracker.onFaceLost(500L)
-        tracker.onFaceLost(800L)
+        tracker.onFaceLost(1400L)
         assertTrue(tracker.isFullyHidden)
         assertTrue(tracker.onFaceSeen(900L)) // snap, no drag from old position
         assertTrue(tracker.alpha >= FacePresenceTracker.BLEND_IN_FLOOR)
@@ -102,8 +105,10 @@ class RecordingLogicTest {
         // No further results at all (inference/camera stall): after the
         // stall timeout the mask must fade instead of freezing.
         tracker.advance(800L)
+        assertEquals(1f, tracker.alpha, 0.001f) // stall grace, no flicker
+        tracker.advance(1400L)
         assertTrue("alpha should fade on stall, was ${tracker.alpha}", tracker.alpha < 1f)
-        tracker.advance(1200L)
+        tracker.advance(1800L)
         assertEquals(0f, tracker.alpha, 0.001f)
         assertTrue(tracker.isFullyHidden)
     }
