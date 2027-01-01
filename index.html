@@ -333,7 +333,7 @@ function paint(){
     presenceAlpha = Math.max(0, presenceAlpha - dtMs/130);
     if (presenceAlpha <= 0 || !smoothed) { smoothed = null; poseAlpha = 1; return; }
   } else {
-    presenceAlpha = Math.min(1, Math.max(0.55, presenceAlpha) + dtMs/120);
+    presenceAlpha = Math.min(1, Math.max(0.85, presenceAlpha) + dtMs/70);
     if (!smoothed) {
       smoothed = found.map(p=>({x:p.x,y:p.y}));
       resetEuro(found);
@@ -350,12 +350,12 @@ function paint(){
       const areaJump=occlusion.lastArea>0?Math.abs(area-occlusion.lastArea)/occlusion.lastArea:0;
       const areaDev=occlusion.baseArea>0?Math.abs(area-occlusion.baseArea)/occlusion.baseArea:0;
       occlusion.lastArea=area;
-      const suspect=(areaJump>0.38&&jitter>0.012)||(areaDev>0.35&&jitter>0.012);
+      const suspect=(areaJump>0.45&&jitter>0.018)||(areaDev>0.45&&jitter>0.018);
       if(suspect){occlusion.suspect++;occlusion.clean=0;}
       else{occlusion.clean++; if(occlusion.clean>=3)occlusion.suspect=0;
         occlusion.baseArea=occlusion.baseArea<=0?area:occlusion.baseArea+(area-occlusion.baseArea)*0.08;}
-      const occluded=occlusion.suspect>=2;
-      occlusion.alpha += ((occluded?0.25:1)-occlusion.alpha)*dtAlpha(occluded?0.35:0.18,dtMs);
+      if(occlusion.suspect>=45){occlusion.suspect=0;occlusion.baseArea=area;} const occluded=occlusion.suspect>=3;
+      occlusion.alpha += ((occluded?0.45:1)-occlusion.alpha)*dtAlpha(occluded?0.35:0.30,dtMs);
       if (!occluded) {
         // One Euro: locked still at rest, instant on head shake.
         for (let i=0;i<found.length;i++){
@@ -375,7 +375,7 @@ function paint(){
   const span = target[454].x - target[234].x;
   const yaw = Math.abs(span) > 1e-4
     ? Math.min(1, Math.abs(((target[1].x - target[234].x) / span - 0.5) * 2)) : 0;
-  const targetAlpha = yaw <= 0.78 ? 1 : yaw >= 1 ? 0.55 : 1 - 0.45 * (yaw - 0.78) / 0.22; // never remove a side
+  const targetAlpha = yaw <= 0.78 ? 1 : yaw >= 1 ? 0.78 : 1 - 0.22 * (yaw - 0.78) / 0.22; // never remove a side
   if (typeof firstFrame !== "undefined" && firstFrame) poseAlpha = targetAlpha;
   else poseAlpha += (targetAlpha - poseAlpha) * dtAlpha(0.25, dtMs);
   const drawAlpha = poseAlpha * presenceAlpha * occlusion.alpha;
@@ -402,10 +402,10 @@ function paint(){
     // contrast from std transfer, saturation from channel spread.
     const lumS=0.299*srcStats.mr+0.587*srcStats.mg+0.114*srcStats.mb;
     const lumL=0.299*camStats.mr+0.587*camStats.mg+0.114*camStats.mb;
-    const brightness=Math.min(1.45,Math.max(0.6,lumL/Math.max(1,lumS)));
+    const brightness=1+(Math.min(1.35,Math.max(0.75,lumL/Math.max(1,lumS)))-1)*0.55;
     const stdS=0.299*srcStats.sr+0.587*srcStats.sg+0.114*srcStats.sb;
     const stdL=0.299*camStats.sr+0.587*camStats.sg+0.114*camStats.sb;
-    const contrast=Math.min(1.35,Math.max(0.7,stdS>4?stdL/stdS:1));
+    const contrast=1+(Math.min(1.25,Math.max(0.80,stdS>12?stdL/stdS:1))-1)*0.55;
     const key=brightness*10+contrast;
     // Set every frame: the filter is reset to "none" after the warp draw
     // below, so gating on change would leave colour match on for exactly
@@ -516,9 +516,9 @@ function paint(){
     sway.vy+=((ty-sway.y)*90-sway.vy*11)*dt;
     sway.vr+=((tr-sway.roll)*90-sway.vr*11)*dt;
     sway.x+=sway.vx*dt; sway.y+=sway.vy*dt; sway.roll+=sway.vr*dt;
-    const hairW=faceW2*Math.min(2.6,Math.max(0.9,hairAnchor[2]/0.52));
+    const hairW=faceW2*Math.min(1.85,Math.max(1.20,hairAnchor[2]/(hairAnchor[4]||0.52)));
     const hairH=hairW*hairCanvas.height/Math.max(1,hairCanvas.width);
-    const cxH=forehead.x+sway.x*faceW2, cyH=forehead.y-hairH*0.30+sway.y*faceH2;
+    const cxH=forehead.x+sway.x*faceW2, cyH=Math.min(forehead.y-hairH*0.30+sway.y*faceH2, forehead.y+faceH2*0.18-hairH/2);
     ctx.save();
     ctx.globalAlpha=Math.min(1,drawAlpha*1.05);
     ctx.translate(cxH,cyH); ctx.rotate(sway.roll*Math.PI/180);
@@ -665,7 +665,7 @@ function buildHairLayer(c, lm){
   const faceW=maxX-minX, faceH=maxY-minY, foreheadY=lm[10].y, centreX=(minX+maxX)/2;
   if(faceW<=0.05||faceH<=0.05) return;
   const left=Math.max(0,minX-faceW*0.34), right=Math.min(1,maxX+faceW*0.34);
-  const top=Math.max(0,foreheadY-faceH*0.72), bottom=Math.min(1,foreheadY+faceH*0.62);
+  const top=Math.max(0,foreheadY-faceH*0.72), bottom=Math.min(1,foreheadY+faceH*0.42);
   if(right-left<0.1||bottom-top<0.1) return;
   const sx=Math.floor(left*c.width), sy=Math.floor(top*c.height);
   const sw=Math.max(1,Math.floor((right-left)*c.width)), sh=Math.max(1,Math.floor((bottom-top)*c.height));
@@ -681,26 +681,38 @@ function buildHairLayer(c, lm){
     return [r/n,g/n,b/n];};
   const bg1=corner(0,0), bg2=corner(hc.width-6,0);
   const bg=[(bg1[0]+bg2[0])/2,(bg1[1]+bg2[1])/2,(bg1[2]+bg2[2])/2];
-  let kept=0;
+  let kept=0,borderSum=0,borderN=0,eyeSum=0,eyeN=0,sepSum=0,sepN=0;
   for(let y=0;y<hc.height;y++)for(let x=0;x<hc.width;x++){
     const i=(y*hc.width+x)*4;
     const normX=left+(x/hc.width)*(right-left), normY=top+(y/hc.height)*(bottom-top);
     const dist=Math.hypot(d[i]-bg[0],d[i+1]-bg[1],d[i+2]-bg[2]);
-    let a=Math.min(1,Math.max(0,(dist-26)/52));
+    const ramp=Math.min(1,Math.max(0,(dist-38)/70)); let a=ramp*ramp*(3-2*ramp)*0.92;
     const side=Math.abs(normX-centreX)/faceW, below=(normY-foreheadY)/faceH;
     let fade=1;
-    if(below>0.04) fade=side>0.46?Math.min(1,Math.max(0,1-(below-0.04)/0.85))
-                                  :Math.min(1,Math.max(0,1-(below-0.04)/0.16));
+    if(below>0.04) fade=side>0.46?Math.min(1,Math.max(0,1-(below-0.04)/0.38))
+                                  :Math.min(1,Math.max(0,1-(below-0.04)/0.08));
     a*=fade;
     const edge=Math.min(x,hc.width-1-x)/(hc.width*0.06);
     const edgeY=Math.min(y,hc.height-1-y)/(hc.height*0.06);
     a*=Math.min(1,edge,edgeY);
     d[i+3]=Math.round(a*255);
-    if(a>0.1)kept++;
+    if(a>0.5)kept++;
+    const bb=Math.max(1,Math.floor(hc.width*0.04));
+    if(x<bb||y<bb||x>=hc.width-bb||y>=hc.height-bb){borderSum+=a;borderN++;}
+    if(side<=0.46&&below>0.12){eyeSum+=a;eyeN++;}
+    if(below>=-0.45&&below<=-0.05&&side<=0.35){sepSum+=dist;sepN++;}
   }
-  if(kept<hc.width*hc.height/40) return;
+  // Quality gate: hair OFF unless provably good (never a black box).
+  const cornerDist=Math.hypot(bg1[0]-bg2[0],bg1[1]-bg2[1],bg1[2]-bg2[2]);
+  const keptFrac=kept/(hc.width*hc.height);
+  const borderAlpha=borderN?borderSum/borderN:1;
+  const eyeAlpha=eyeN?eyeSum/eyeN:0;
+  const sep=sepN?sepSum/sepN:0;
+  if(left<=0.005||right>=0.995||top<=0.005||faceW<0.18||faceW>0.70||
+     cornerDist>18||sep<70||keptFrac<0.06||keptFrac>0.45||
+     borderAlpha>0.08||eyeAlpha>0.02) return;
   hctx.putImageData(img,0,0);
-  hairCanvas=hc; hairAnchor=[left,top,right-left,bottom-top];
+  hairCanvas=hc; hairAnchor=[left,top,right-left,bottom-top,faceW];
 }
 document.getElementById("file").onchange = async (e)=>{
   const file = e.target.files?.[0];
@@ -741,7 +753,7 @@ document.getElementById("file").onchange = async (e)=>{
     srcAvg = averageColour(c, bx+bw*0.28, by+bh*0.28, bw*0.44, bh*0.44);
     srcStats = colourStats(c, bx+bw*0.30, by+bh*0.30, bw*0.40, bh*0.40);
     camStats = null;
-    buildHairLayer(c, srcLm);
+    if(found) buildHairLayer(c, srcLm); else {hairCanvas=null;hairAnchor=null;}
     const thumb = document.getElementById("faceThumb");
     thumb.src = objectUrl; thumb.hidden = false;
     document.getElementById("faceIcon").style.display = "none";

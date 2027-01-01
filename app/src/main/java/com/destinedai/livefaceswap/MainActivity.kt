@@ -1151,7 +1151,7 @@ class MainActivity : ComponentActivity() {
         val left = (minX - faceW * 0.34f).coerceIn(0f, 1f)
         val right = (maxX + faceW * 0.34f).coerceIn(0f, 1f)
         val top = (foreheadY - faceH * 0.72f).coerceIn(0f, 1f)
-        val bottom = (foreheadY + faceH * 0.62f).coerceIn(0f, 1f)
+        val bottom = (foreheadY + faceH * 0.42f).coerceIn(0f, 1f)
         if (right - left < 0.1f || bottom - top < 0.1f) return null
         val srcLeft = (left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
         val srcTop = (top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
@@ -1179,6 +1179,9 @@ class MainActivity : ComponentActivity() {
         val outH = maxOf(1, srcH * outW / srcW)
         val pixels = IntArray(outW * outH)
         var kept = 0
+        var borderAlphaSum = 0.0; var borderCount = 0
+        var eyeAlphaSum = 0.0; var eyeCount = 0
+        var sepSum = 0.0; var sepCount = 0
         for (oy in 0 until outH) {
             val normY = top + (oy.toFloat() / outH) * (bottom - top)
             for (ox in 0 until outW) {
@@ -1190,7 +1193,8 @@ class MainActivity : ComponentActivity() {
                 val dg = Color.green(pixel) - bgG
                 val db = Color.blue(pixel) - bgB
                 val dist = kotlin.math.sqrt(dr * dr + dg * dg + db * db)
-                var alpha = ((dist - 26f) / 52f).coerceIn(0f, 1f)
+                val ramp = ((dist - 38f) / 70f).coerceIn(0f, 1f)
+                var alpha = ramp * ramp * (3f - 2f * ramp) * 0.92f
                 // Exclude face interior: below the forehead line and inside
                 // the oval width, fade out; side hair may fall lower.
                 val sideDistance = kotlin.math.abs(normX - centreX) / faceW
@@ -1198,8 +1202,8 @@ class MainActivity : ComponentActivity() {
                 val interiorFade = when {
                     belowForehead <= 0.04f -> 1f
                     sideDistance > 0.46f ->
-                        (1f - (belowForehead - 0.04f) / 0.85f).coerceIn(0f, 1f)
-                    else -> (1f - (belowForehead - 0.04f) / 0.16f).coerceIn(0f, 1f)
+                        (1f - (belowForehead - 0.04f) / 0.38f).coerceIn(0f, 1f)
+                    else -> (1f - (belowForehead - 0.04f) / 0.08f).coerceIn(0f, 1f)
                 }
                 alpha *= interiorFade
                 // Feather anchor edges.
@@ -1207,17 +1211,44 @@ class MainActivity : ComponentActivity() {
                 val edgeY = minOf(oy, outH - 1 - oy).toFloat() / maxOf(1f, outH * 0.06f)
                 alpha *= minOf(1f, edgeX, edgeY).coerceIn(0f, 1f)
                 val a = (alpha * 255f).toInt().coerceIn(0, 255)
-                if (a > 24) kept++
+                if (alpha > 0.5f) kept++
+                val borderBand = maxOf(1, (outW * 0.04f).toInt())
+                if (ox < borderBand || oy < borderBand ||
+                    ox >= outW - borderBand || oy >= outH - borderBand
+                ) { borderAlphaSum += alpha; borderCount++ }
+                if (sideDistance <= 0.46f && belowForehead > 0.12f) {
+                    eyeAlphaSum += alpha; eyeCount++
+                }
+                if (belowForehead in -0.45f..-0.05f && sideDistance <= 0.35f) {
+                    sepSum += dist; sepCount++
+                }
                 pixels[oy * outW + ox] = Color.argb(
                     a, Color.red(pixel), Color.green(pixel), Color.blue(pixel)
                 )
             }
         }
-        // Too little hair found (bald/very short/cropped): no layer rather
-        // than a background blob floating over the head.
-        if (kept < outW * outH / 40) return null
+        // Quality gate: hair layer OFF unless provably good. A missing
+        // layer (own hair shows) always beats a black/textured rectangle
+        // (v1.4.4 phone proof). Dark bg + dark hair gates OFF honestly.
+        val cornerDist = kotlin.math.sqrt(
+            (bg1.first - bg2.first) * (bg1.first - bg2.first) +
+                (bg1.second - bg2.second) * (bg1.second - bg2.second) +
+                (bg1.third - bg2.third) * (bg1.third - bg2.third)
+        )
+        val stats = HairMatteStats(
+            cornerDistance = cornerDist,
+            separability = if (sepCount > 0) (sepSum / sepCount).toFloat() else 0f,
+            keptFraction = kept.toFloat() / maxOf(1, outW * outH),
+            borderAlpha = if (borderCount > 0)
+                (borderAlphaSum / borderCount).toFloat() else 1f,
+            eyeBandAlpha = if (eyeCount > 0)
+                (eyeAlphaSum / eyeCount).toFloat() else 0f,
+            anchorClamped = left <= 0.005f || right >= 0.995f || top <= 0.005f,
+            sourceFaceWidthFrac = faceW
+        )
+        if (!hairMatteAccepted(stats)) return null
         val hair = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
-        return hair to floatArrayOf(left, top, right - left, bottom - top)
+        return hair to floatArrayOf(left, top, right - left, bottom - top, faceW)
     }
 
     /** Average colour inside a normalised rectangle of the photo. */

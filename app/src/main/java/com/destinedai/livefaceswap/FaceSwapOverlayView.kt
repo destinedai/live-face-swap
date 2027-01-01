@@ -85,6 +85,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
     @Volatile private var colourScaleR = 1f
     @Volatile private var colourScaleG = 1f
     @Volatile private var colourScaleB = 1f
+    @Volatile private var colourOffsetR = 0f
+    @Volatile private var colourOffsetG = 0f
+    @Volatile private var colourOffsetB = 0f
 
     // Last computed mesh, normalised to the analysis frame, for the video
     // recorder. Guarded by snapshotLock; written in onDraw, read by the
@@ -221,6 +224,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
      */
     override fun setSource(bitmap: Bitmap, landmarks: FloatArray, averageColor: Int) {
         synchronized(stateLock) {
+            synchronized(snapshotLock) { snapshotValid = false }
             sourceBitmap = bitmap
             sourceAverageColor = averageColor
             val count = min(FaceMesh.VERTEX_COUNT, landmarks.size / 2)
@@ -249,6 +253,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
      */
     override fun setSourceFallback(bitmap: Bitmap, averageColor: Int) {
         synchronized(stateLock) {
+            synchronized(snapshotLock) { snapshotValid = false }
             sourceBitmap = bitmap
             sourceAverageColor = averageColor
             fallbackRect = fallbackFaceRect(bitmap.width, bitmap.height)
@@ -485,6 +490,8 @@ class FaceSwapOverlayView @JvmOverloads constructor(
 
     override fun setHairLayer(bitmap: Bitmap?, anchorRect: FloatArray?) {
         synchronized(stateLock) {
+            synchronized(snapshotLock) { snapshotValid = false }
+            hairAlphaSnapshot = 0f
             hairBitmap = bitmap
             hairAnchor = anchorRect?.copyOf()
             hairSway.reset()
@@ -505,6 +512,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
             }
             val t = colourTransferSmoothed
             colourScaleR = t[0]; colourScaleG = t[2]; colourScaleB = t[4]
+            colourOffsetR = t[1]; colourOffsetG = t[3]; colourOffsetB = t[5]
             paint.colorFilter = ColorMatrixColorFilter(
                 ColorMatrix(
                     floatArrayOf(
@@ -520,6 +528,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         if (sourceAverageColor == Color.TRANSPARENT || cameraAvgR < 0f) {
             paint.colorFilter = null
             colourScaleR = 1f; colourScaleG = 1f; colourScaleB = 1f
+            colourOffsetR = 0f; colourOffsetG = 0f; colourOffsetB = 0f
             return
         }
         val srcR = max(1f, Color.red(sourceAverageColor).toFloat())
@@ -530,6 +539,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         val scaleG = (cameraAvgG / srcG).coerceIn(0.70f, 1.40f)
         val scaleB = (cameraAvgB / srcB).coerceIn(0.70f, 1.40f)
         colourScaleR = scaleR; colourScaleG = scaleG; colourScaleB = scaleB
+        colourOffsetR = 0f; colourOffsetG = 0f; colourOffsetB = 0f
         paint.colorFilter = ColorMatrixColorFilter(
             ColorMatrix(
                 floatArrayOf(
@@ -635,12 +645,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                 // distance alone leaves jaw-side points inside the ellipse
                 // and therefore semi-opaque, producing a hard jaw edge. The
                 // gradient then runs across the first ring of triangles.
-                val feather = when {
-                    isOvalVertex[i] -> 0f
-                    ratio <= featherStart -> 1f
-                    ratio >= 1f -> 0f
-                    else -> (1f - ratio) / (1f - featherStart)
-                }
+                val feather = featherAlpha(ratio, isOvalVertex[i], yawAmount)
                 val alpha = (feather * poseAlpha * presenceAlpha * occlusion.occlusionAlpha * 255f).toInt().coerceIn(0, 255)
                 vertexColors[i] = Color.argb(alpha, 255, 255, 255)
             }
@@ -748,7 +753,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         shadowRect.set(cx - rx * 1.04f, shadowCy - ry * 1.02f, cx + rx * 1.04f, shadowCy + ry * 1.02f)
         shadowPaint.shader = RadialGradient(
             cx, shadowCy, max(rx, ry) * 1.05f,
-            Color.argb((52f * alpha).toInt().coerceIn(0, 255), 20, 12, 8),
+            Color.argb((28f * alpha).toInt().coerceIn(0, 255), 20, 12, 8),
             Color.TRANSPARENT,
             Shader.TileMode.CLAMP
         )
@@ -785,14 +790,20 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         hairSway.update(headVelX, headVelY, rollDeg, dtMs)
         // Anchor rect is in normalised photo coords; its width relative to
         // the source face width tells us how wide hair is vs the face.
-        val hairWidthPx = faceWidth * (anchor[2] / SOURCE_FACE_WIDTH_FRAC)
-            .coerceIn(0.9f, 2.6f)
+        val sourceFaceFrac = if (anchor.size > 4 && anchor[4] > 0.05f) anchor[4]
+            else SOURCE_FACE_WIDTH_FRAC
+        val hairWidthPx = faceWidth * (anchor[2] / sourceFaceFrac)
+            .coerceIn(1.20f, 1.85f)
         val hairHeightPx = hairWidthPx * hair.height / max(1, hair.width)
         val centreX = foreheadX + hairSway.offsetX * faceWidth
         // Hair sits above the forehead, overlapping the top of the oval so
         // there is no gap; sway adds vertical lag.
-        val centreY = foreheadY - hairHeightPx * 0.30f +
-            hairSway.offsetY * faceHeight
+        // Rect bottom never below forehead + 0.18 face heights: hair must
+        // not cover the eyes even if the matte is imperfect.
+        val centreY = min(
+            foreheadY - hairHeightPx * 0.30f + hairSway.offsetY * faceHeight,
+            foreheadY + faceHeight * 0.18f - hairHeightPx / 2f
+        )
         hairMatrix.reset()
         hairMatrix.postScale(
             hairWidthPx / max(1, hair.width),
@@ -800,7 +811,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         )
         hairMatrix.postTranslate(centreX - hairWidthPx / 2f, centreY - hairHeightPx / 2f)
         hairMatrix.postRotate(hairSway.rollDeg, centreX, centreY)
-        hairPaint.alpha = (235f * alpha).toInt().coerceIn(0, 255)
+        hairPaint.alpha = (225f * alpha).toInt().coerceIn(0, 255)
         canvas.drawBitmap(hair, hairMatrix, hairPaint)
         hairCentreNormX = (centreX - offsetX) / (imageWidth * scale)
         hairCentreNormY = (centreY - offsetY) / (imageHeight * scale)
@@ -841,6 +852,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
                     colourScaleR = colourScaleR,
                     colourScaleG = colourScaleG,
                     colourScaleB = colourScaleB,
+                    colourOffsetR = colourOffsetR,
+                    colourOffsetG = colourOffsetG,
+                    colourOffsetB = colourOffsetB,
                     hairBitmap = hairBitmap,
                     hairCentreX = hairCentreNormX,
                     hairCentreY = hairCentreNormY,
@@ -862,7 +876,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         private const val WATCHDOG_REDRAW_MS = 260L
         private const val MOUTH_OPEN_RATIO = 0.16f
         private const val OVAL_EXPANSION = 1.07f
-        private const val FEATHER_START = 0.84f
+        private const val FEATHER_START = 0.93f
 
         /** Expression landmarks take at least this much of each new frame. */
         private const val EXPRESSION_ALPHA = 0.90f
@@ -870,7 +884,7 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         /** Yaw proxy (0 frontal … 1 profile) where the graceful fade runs. */
         private const val FADE_START_YAW = 0.78f
         private const val FADE_END_YAW = 1.0f
-        private const val PROFILE_MIN_ALPHA = 0.55f
+        private const val PROFILE_MIN_ALPHA = 0.78f
 
         /** Inner-lip ring: triangles inside it are left unmeshed (see above). */
         private val INNER_LIP_LANDMARKS: Set<Int> = setOf(
@@ -911,6 +925,9 @@ data class MeshSnapshot(
     val colourScaleR: Float,
     val colourScaleG: Float,
     val colourScaleB: Float,
+    val colourOffsetR: Float = 0f,
+    val colourOffsetG: Float = 0f,
+    val colourOffsetB: Float = 0f,
     val hairBitmap: Bitmap? = null,
     val hairCentreX: Float = 0f,
     val hairCentreY: Float = 0f,

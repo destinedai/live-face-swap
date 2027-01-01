@@ -680,14 +680,10 @@ class VideoRecorder(
             val cropRight = crop[0] + crop[2]
             val cropBottom = crop[1] + crop[3]
             quadTexCoords.clear()
-            quadTexCoords.put(
-                floatArrayOf(
-                    cropLeft, 1f - cropBottom,
-                    cropRight, 1f - cropBottom,
-                    cropLeft, 1f - cropTop,
-                    cropRight, 1f - cropTop
-                )
-            )
+            // v = row fraction from top (GLUtils uploads top row at v=0):
+            // bottom vertices sample cropBottom, top sample cropTop.
+            // v1.4.4 inverted this and recorded upside down.
+            quadTexCoords.put(glQuadTexCoords(crop))
             quadTexCoords.flip()
             bindAttrib(quadProgram, "aPosition", quadPositions, 2)
             bindAttrib(quadProgram, "aTexCoord", quadTexCoords, 2)
@@ -721,11 +717,13 @@ class VideoRecorder(
             }
             meshPositions.flip()
             meshTexCoords.clear()
-            // Flip v for the same top-down bitmap reason as the quad.
+            // v identical to preview normalised UV (row fraction from top).
+            // v1.4.4 flipped v, sampling clothing onto the face.
             i = 0
             while (i < mesh.texCoords.size) {
-                meshTexCoords.put(mesh.texCoords[i])
-                meshTexCoords.put(1f - mesh.texCoords[i + 1])
+                val uv = glMeshTexCoord(mesh.texCoords[i], mesh.texCoords[i + 1])
+                meshTexCoords.put(uv[0])
+                meshTexCoords.put(uv[1])
                 i += 2
             }
             meshTexCoords.flip()
@@ -789,6 +787,10 @@ class VideoRecorder(
                     GLES20.glGetUniformLocation(meshProgram, "uColourScale"),
                     1f, 1f, 1f
                 )
+                GLES20.glUniform3f(
+                    GLES20.glGetUniformLocation(meshProgram, "uColourOffset"),
+                    0f, 0f, 0f
+                )
                 GLES20.glDrawElements(
                     GLES20.GL_TRIANGLES, 6, GLES20.GL_UNSIGNED_SHORT, hairIndices
                 )
@@ -805,6 +807,11 @@ class VideoRecorder(
                 GLES20.glGetUniformLocation(meshProgram, "uColourScale"),
                 mesh.colourScaleR, mesh.colourScaleG, mesh.colourScaleB
             )
+            GLES20.glUniform3f(
+                    GLES20.glGetUniformLocation(meshProgram, "uColourOffset"),
+                    mesh.colourOffsetR / 255f, mesh.colourOffsetG / 255f,
+                    mesh.colourOffsetB / 255f
+                )
             GLES20.glDrawElements(
                 GLES20.GL_TRIANGLES, mesh.indices.size,
                 GLES20.GL_UNSIGNED_SHORT, meshIndices
@@ -920,11 +927,17 @@ class VideoRecorder(
                 #endif
                 uniform sampler2D uTexture;
                 uniform vec3 uColourScale;
+                uniform vec3 uColourOffset;
                 varying vec2 vTexCoord;
                 varying float vAlpha;
                 void main() {
                     vec4 colour = texture2D(uTexture, vTexCoord);
-                    gl_FragColor = vec4(colour.rgb * uColourScale, vAlpha);
+                    // Respect texture alpha: transparent matte pixels are
+                    // premultiplied black; ignoring colour.a drew them as
+                    // an opaque black rectangle (v1.4.4 phone proof).
+                    vec3 rgb = colour.rgb / max(colour.a, 0.004);
+                    gl_FragColor = vec4(rgb * uColourScale + uColourOffset,
+                        colour.a * vAlpha);
                 }
             """
         }

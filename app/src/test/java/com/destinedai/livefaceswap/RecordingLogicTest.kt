@@ -101,9 +101,9 @@ class RecordingLogicTest {
         assertEquals(1f, tracker.alpha, 0.001f)
         // No further results at all (inference/camera stall): after the
         // stall timeout the mask must fade instead of freezing.
-        tracker.advance(600L)
+        tracker.advance(800L)
         assertTrue("alpha should fade on stall, was ${tracker.alpha}", tracker.alpha < 1f)
-        tracker.advance(900L)
+        tracker.advance(1200L)
         assertEquals(0f, tracker.alpha, 0.001f)
         assertTrue(tracker.isFullyHidden)
     }

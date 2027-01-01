@@ -32,7 +32,7 @@ never leave your device.
 
 ## Features
 
-*Version 1.4.4 — full-face stability: One-Euro landmark stabilization (no shaking, no lag on head shake), culling that never removes a facial side at side angles, automatic skin-colour transfer to your live tone, hair lifted from the photo and worn with spring sway, hand-over-face fade, contact shading so the face sits on the head; plus 1.4.3 zoom and adaptive quality.*
+*Version 1.4.5 — full-face stability: One-Euro landmark stabilization (no shaking, no lag on head shake), culling that never removes a facial side at side angles, automatic skin-colour transfer to your live tone, hair lifted from the photo only when the matte passes a strict quality gate (otherwise your own hair shows — never a black box) and worn with spring sway, hand-over-face fade, contact shading so the face sits on the head; plus 1.4.3 zoom and adaptive quality.*
 
 *Version 1.4.3 — zoom (pinch, double-tap, slider pill) on front and back cameras with the swap mesh, photo and recording staying aligned at every ratio; fully automatic adaptive quality that holds the frame budget without settings; plus the 1.3.0 reliability fixes (front-camera mesh, photo recognition retries with approximate-alignment fallback, clean Natural voice bypass, voice/recording sync).*
 

@@ -172,7 +172,7 @@ fun fallbackFaceRect(photoWidth: Int, photoHeight: Int): FloatArray {
     val aspect = photoWidth.toFloat() / photoHeight.toFloat()
     // Face box aspect (w/h) ~0.78. Height 84% of frame, width derived, both
     // clamped so the box never leaves the photo.
-    var heightFrac = 0.84f
+    var heightFrac = 0.62f
     var widthFrac = heightFrac * 0.78f / aspect
     if (widthFrac > 0.92f) {
         widthFrac = 0.92f
@@ -420,13 +420,16 @@ data class ColourStats(
  * user touching anything. Returns [scaleR, offsetR, scaleG, offsetG,
  * scaleB, offsetB] in 0..255 space.
  */
-fun colourTransfer(source: ColourStats, live: ColourStats, strength: Float = 0.85f): FloatArray {
+fun colourTransfer(source: ColourStats, live: ColourStats, strength: Float = 0.55f): FloatArray {
+    // Conservative bounds: v1.4.4 washed the face out (scale 0.62, offset
+    // +66 crushed contrast and lifted blacks). Skin match must nudge tone,
+    // never repaint it.
     fun channel(srcMean: Float, srcStd: Float, liveMean: Float, liveStd: Float): FloatArray {
-        val rawScale = if (srcStd > 4f) liveStd / srcStd else 1f
-        val scale = (1f + (rawScale.coerceIn(0.55f, 1.8f) - 1f) * strength)
-            .coerceIn(0.6f, 1.7f)
+        val rawScale = if (srcStd > 12f) liveStd / srcStd else 1f
+        val scale = (1f + (rawScale.coerceIn(0.80f, 1.25f) - 1f) * strength)
+            .coerceIn(0.82f, 1.22f)
         val offset = (liveMean - srcMean * scale) * strength
-        return floatArrayOf(scale, offset.coerceIn(-70f, 70f))
+        return floatArrayOf(scale, offset.coerceIn(-38f, 38f))
     }
     val r = channel(source.meanR, source.stdR, live.meanR, live.stdR)
     val g = channel(source.meanG, source.stdG, live.meanG, live.stdG)
@@ -475,9 +478,12 @@ class OcclusionTracker {
         val areaDeviation = if (baselineBboxArea > 0f && area > 0f) {
             kotlin.math.abs(area - baselineBboxArea) / baselineBboxArea
         } else 0f
-        val suspect = (areaJump > 0.38f && meanJitter > 0.012f) ||
-            (areaDeviation > 0.35f && meanJitter > 0.012f) ||
-            (centroidJump > 0.16f && meanJitter > 0.02f)
+        // Stricter than v1.4.4: genuine head motion / moving closer read as
+        // jitter-vs-smoothed and locked alpha at 0.25 (ghost face). Only a
+        // strong, sustained signature counts as a hand now.
+        val suspect = (areaJump > 0.45f && meanJitter > 0.018f) ||
+            (areaDeviation > 0.45f && meanJitter > 0.018f) ||
+            (centroidJump > 0.20f && meanJitter > 0.028f)
         if (suspect) {
             suspectFrames++
             cleanFrames = 0
@@ -488,9 +494,15 @@ class OcclusionTracker {
             baselineBboxArea = if (baselineBboxArea <= 0f) area
             else baselineBboxArea + (area - baselineBboxArea) * 0.08f
         }
-        val occluded = suspectFrames >= 2
-        val target = if (occluded) 0.25f else 1f
-        val step = smoothingAlpha(if (occluded) 0.35f else 0.18f, dtMs)
+        // Hard re-baseline: never stay occluded longer than ~1.5s; a real
+        // hand moves on, a false positive must not pin the ghost forever.
+        if (suspectFrames >= 45) {
+            suspectFrames = 0
+            baselineBboxArea = area
+        }
+        val occluded = suspectFrames >= 3
+        val target = if (occluded) 0.45f else 1f
+        val step = smoothingAlpha(if (occluded) 0.35f else 0.30f, dtMs)
         occlusionAlpha += (target - occlusionAlpha) * step
         return occluded
     }
@@ -548,4 +560,62 @@ class HairSway(
         offsetX = 0f; offsetY = 0f; rollDeg = 0f
         velX = 0f; velY = 0f; velRoll = 0f
     }
+}
+
+/**
+ * Feather alpha for a vertex at elliptical [ratio] (0 centre, 1 oval edge).
+ * Interior (ratio <= 0.93 frontal) is exactly opaque — v1.4.4 feathered
+ * from 0.84, leaving a wide semi-transparent perimeter (ghost face).
+ * Oval vertices are always transparent so the join has no hard edge.
+ */
+fun featherAlpha(ratio: Float, isOval: Boolean, yawAmount: Float): Float {
+    if (isOval) return 0f
+    val start = 0.93f - yawAmount.coerceIn(0f, 1f) * 0.05f
+    if (ratio <= start) return 1f
+    if (ratio >= 1f) return 0f
+    val t = (1f - ratio) / (1f - start)
+    return Math.pow(t.toDouble(), 0.65).toFloat().coerceIn(0f, 1f)
+}
+
+/**
+ * GL texture coordinates for the recorder camera quad (BL, BR, TL, TR).
+ * GLUtils uploads the bitmap top row at v=0, so v is the row fraction
+ * from the top: bottom vertices sample cropBottom, top sample cropTop.
+ * v1.4.4 inverted this (1-cropBottom / 1-cropTop) — upside-down MP4.
+ */
+fun glQuadTexCoords(crop: FloatArray): FloatArray {
+    val left = crop[0]; val top = crop[1]
+    val right = crop[0] + crop[2]; val bottom = crop[1] + crop[3]
+    return floatArrayOf(left, bottom, right, bottom, left, top, right, top)
+}
+
+/** GL mesh texture coordinate: identical to preview normalised UV. */
+fun glMeshTexCoord(x: Float, y: Float): FloatArray = floatArrayOf(x, y)
+
+/** Statistics of a candidate hair matte, for the quality gate. */
+data class HairMatteStats(
+    val cornerDistance: Float,
+    val separability: Float,
+    val keptFraction: Float,
+    val borderAlpha: Float,
+    val eyeBandAlpha: Float,
+    val anchorClamped: Boolean,
+    val sourceFaceWidthFrac: Float
+)
+
+/**
+ * Hair layer quality gate: OFF unless provably good. A missing hair layer
+ * (own hair shows) always beats a black/textured rectangle (v1.4.4 phone
+ * proof). Dark background + dark hair cannot be separated by colour
+ * distance, so it gates OFF honestly instead of guessing.
+ */
+fun hairMatteAccepted(stats: HairMatteStats): Boolean {
+    if (stats.anchorClamped) return false
+    if (stats.sourceFaceWidthFrac < 0.18f || stats.sourceFaceWidthFrac > 0.70f) return false
+    if (stats.cornerDistance > 18f) return false
+    if (stats.separability < 70f) return false
+    if (stats.keptFraction < 0.06f || stats.keptFraction > 0.45f) return false
+    if (stats.borderAlpha > 0.08f) return false
+    if (stats.eyeBandAlpha > 0.02f) return false
+    return true
 }

@@ -91,7 +91,9 @@ class SwapLogicTest {
             assertTrue(rect[0] >= 0f && rect[1] >= 0f)
             assertTrue(rect[0] + rect[2] <= 1.001f)
             assertTrue(rect[1] + rect[3] <= 1.001f)
-            assertTrue(rect[2] > 0.3f && rect[3] > 0.3f)
+            assertTrue(rect[2] > 0.25f && rect[3] > 0.25f)
+            // Chin UVs stay off clothing: rect bottom bounded.
+            assertTrue(rect[1] + rect[3] <= 0.82f)
         }
     }
 
@@ -252,5 +254,53 @@ class StabilizationAndColourTest {
         // Roll follows head roll with lag.
         repeat(20) { sway.update(0f, 0f, headRollDeg = 18f, dtMs = 33L) }
         assertTrue("roll follows ${sway.rollDeg}", sway.rollDeg > 6f)
+    }
+
+    @Test
+    fun `feather interior opaque and gl texcoords upright`() {
+        // Interior exactly opaque frontal (no ghost perimeter).
+        for (r in floatArrayOf(0f, 0.5f, 0.85f, 0.93f)) {
+            assertEquals(1f, featherAlpha(r, false, 0f), 0.001f)
+        }
+        assertEquals(0f, featherAlpha(0.5f, true, 0f), 0f)
+        assertTrue(featherAlpha(0.96f, false, 0f) > 0.5f)
+        // Recorder quad: bottom vertices sample larger v (lower rows).
+        val q = glQuadTexCoords(floatArrayOf(0f, 0f, 1f, 1f))
+        assertEquals(1f, q[1], 0.001f); assertEquals(0f, q[5], 0.001f)
+        val tall = glQuadTexCoords(floatArrayOf(0.19f, 0f, 0.62f, 1f))
+        assertTrue(tall[1] > tall[5])
+        // Mesh UV identical to preview (forehead stays forehead).
+        assertEquals(0.15f, glMeshTexCoord(0.5f, 0.15f)[1], 0.001f)
+        assertEquals(0.70f, glMeshTexCoord(0.5f, 0.70f)[1], 0.001f)
+    }
+
+    @Test
+    fun `hair gate rejects black box cases and accepts clean matte`() {
+        val clean = HairMatteStats(8f, 120f, 0.25f, 0.02f, 0f, false, 0.45f)
+        assertTrue(hairMatteAccepted(clean))
+        // Dark bg + dark hair: separability too low -> OFF, never black box.
+        assertFalse(hairMatteAccepted(clean.copy(separability = 20f)))
+        // Rectangle matte: kept/border too high -> OFF.
+        assertFalse(hairMatteAccepted(clean.copy(keptFraction = 0.9f)))
+        assertFalse(hairMatteAccepted(clean.copy(borderAlpha = 0.6f)))
+        // Corners disagree (hair in corner) -> OFF.
+        assertFalse(hairMatteAccepted(clean.copy(cornerDistance = 90f)))
+        // Matte over eyes -> OFF.
+        assertFalse(hairMatteAccepted(clean.copy(eyeBandAlpha = 0.4f)))
+        assertFalse(hairMatteAccepted(clean.copy(anchorClamped = true)))
+        assertFalse(hairMatteAccepted(clean.copy(keptFraction = 0.01f)))
+    }
+
+    @Test
+    fun `colour transfer bounded no washout`() {
+        val t = colourTransfer(
+            ColourStats(150f, 150f, 150f, 60f, 60f, 60f),
+            ColourStats(170f, 170f, 170f, 25f, 25f, 25f)
+        )
+        for (i in intArrayOf(0, 2, 4)) assertTrue(t[i] in 0.82f..1.22f)
+        for (i in intArrayOf(1, 3, 5)) assertTrue(kotlin.math.abs(t[i]) <= 38f)
+        // Blacks not lifted into grey, whites not crushed.
+        assertTrue(30f * t[0] + t[1] <= 55f)
+        assertTrue(230f * t[0] + t[1] >= 200f)
     }
 }
