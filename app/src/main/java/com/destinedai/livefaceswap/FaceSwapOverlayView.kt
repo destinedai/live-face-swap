@@ -606,6 +606,9 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         bitmap: Bitmap, landmarks: FloatArray, averageColor: Int, yawDeg: Float
     ) {
         synchronized(stateLock) {
+            // New angle source: any exported snapshot may reference the
+            // old dominant bitmap/texcoords; invalidate until next draw.
+            synchronized(snapshotLock) { snapshotValid = false }
             val angle = classifySourceYaw(yawDeg)
             if (angle == SourceAngle.FRONT) {
                 // A frontal angle photo is just a new front photo.
@@ -1338,9 +1341,14 @@ class FaceSwapOverlayView @JvmOverloads constructor(
         canvas: Canvas, scale: Float, offsetX: Float, offsetY: Float,
         dtMs: Long, alpha: Float
     ) {
-        val hair = hairBitmap ?: return
-        val anchor = hairAnchor ?: return
-        if (alpha <= 0.01f || hair.isRecycled) return
+        val hair = hairBitmap
+        val anchor = hairAnchor
+        if (hair == null || anchor == null || alpha <= 0.01f || hair.isRecycled) {
+            // No hair drawn this frame: recording snapshot must not
+            // keep exporting a stale hair alpha/transform.
+            hairAlphaSnapshot = 0f
+            return
+        }
         fun vx(index: Int) = smoothed[index * 2] * imageWidth * scale + offsetX
         fun vy(index: Int) = smoothed[index * 2 + 1] * imageHeight * scale + offsetY
         val leftTempleX = vx(234); val leftTempleY = vy(234)

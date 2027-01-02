@@ -12,8 +12,8 @@
  * the app despite a good cache, and stale-while-revalidate for the AI
  * runtime so a model update is picked up instead of served forever.
  */
-const SHELL_CACHE = "live-face-swap-shell-v2";
-const RUNTIME_CACHE = "live-face-swap-runtime-v2";
+const SHELL_CACHE = "live-face-swap-shell-v3"; // v1.5.1
+const RUNTIME_CACHE = "live-face-swap-runtime-v3";
 const SHELL = [
   "./",
   "./index.html",

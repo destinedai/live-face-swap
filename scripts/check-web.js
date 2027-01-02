@@ -84,6 +84,40 @@ try {
 check("sw caches shell files individually", sw.includes("Promise.allSettled"));
 check("sw awaits cache writes", sw.includes("event.waitUntil(cache.put"));
 
+// v1.5.1 guards: version sync across Android/web/docs/cache.
+const gradle = fs.readFileSync(path.join(root, "app/build.gradle.kts"), "utf8");
+const readme = fs.readFileSync(path.join(root, "README.md"), "utf8");
+const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+const versionName = (gradle.match(/versionName = "([^"]+)"/) || [])[1];
+const versionCode = (gradle.match(/versionCode = (\d+)/) || [])[1];
+check("version is 1.5.1 / versionCode 17",
+  versionName === "1.5.1" && versionCode === "17");
+check("package.json version in sync", pkg.version === versionName);
+check("README version + protocol in sync",
+  readme.includes(`Version ${versionName} `) &&
+  readme.includes(`Phone acceptance protocol (v${versionName})`));
+check("sw cache bumped for release",
+  sw.includes("live-face-swap-shell-v3") &&
+  sw.includes("live-face-swap-runtime-v3"));
+// Any decodable photo is accepted: no copy demanding a specific format.
+check("no JPG/PNG demand string",
+  !/(please|must|only|use|choose|upload|try)[^<]{0,40}\b(JPG|JPEG|PNG)\b/i.test(html) &&
+  html.includes('accept="image/*"'));
+// Flip + swap + zoom stay live during recording; file picker not AI-gated.
+check("flip during recording present",
+  html.includes("flipping while recording is allowed") &&
+  html.includes("flipInFlight") &&
+  !/id="flipBtn"[^>]*dimWhileRec/.test(html));
+check("swap toggle + zoom pill live during recording",
+  !/id="swap"[^>]*dimWhileRec/.test(html) &&
+  !/id="zoomPill"[^>]*dimWhileRec/.test(html));
+check("file input enabled immediately (not AI-gated)",
+  !/id="file"[^>]*\bdisabled\b/.test(html) &&
+  !html.includes('getElementById("file").disabled = false'));
+check("recording guard + onerror cleanup + monitor mute",
+  html.includes("recordBusy") && html.includes("recorder.onerror") &&
+  html.includes("__setVoiceMonitorMuted"));
+
 if (failures) {
   console.error(`${failures} web check(s) failed`);
   process.exit(1);

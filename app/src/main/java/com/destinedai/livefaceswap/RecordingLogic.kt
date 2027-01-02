@@ -62,6 +62,59 @@ class RecordingStateMachine {
 }
 
 /**
+ * Whether the front/back camera may be flipped in [state] (v1.5.1).
+ *
+ * RECORDING is allowed: the recorder runs on its own thread, holds the
+ * last offered frame during the rebind gap, and the audio tap is
+ * independent of the camera, so the recording stays continuous (the
+ * swapped-face source is untouched; tracking resets and re-acquires on
+ * the new camera). STARTING/STOPPING are not: the encoder is coming up
+ * or finalising the file, and a rebind then could strand the recording
+ * with no frames at exactly the moment it is being opened/closed.
+ */
+fun canFlipCamera(state: RecordingState): Boolean = when (state) {
+    RecordingState.IDLE,
+    RecordingState.RECORDING,
+    RecordingState.ERROR -> true
+    RecordingState.STARTING,
+    RecordingState.STOPPING -> false
+}
+
+/**
+ * Debounces camera flips: at most one rebind in flight, and accepted
+ * flips are at least [minIntervalMs] apart, so rapid taps cannot thrash
+ * the camera HAL with bind/unbind cycles mid-recording. Time is supplied
+ * by the caller (monotonic milliseconds) for testability. [release] is
+ * idempotent and must be called when the rebind settles (success,
+ * failure/revert, or a safety timeout) so a hung bind cannot disable
+ * flipping for the rest of the session.
+ */
+class CameraFlipGate(private val minIntervalMs: Long = DEFAULT_MIN_INTERVAL_MS) {
+    private var lastAcceptedMs: Long? = null
+
+    var isInFlight: Boolean = false
+        private set
+
+    /** True (and gate held) if a flip may start at [nowMs]. */
+    fun tryAcquire(nowMs: Long): Boolean {
+        if (isInFlight) return false
+        val last = lastAcceptedMs
+        if (last != null && nowMs - last < minIntervalMs) return false
+        isInFlight = true
+        lastAcceptedMs = nowMs
+        return true
+    }
+
+    fun release() {
+        isInFlight = false
+    }
+
+    companion object {
+        const val DEFAULT_MIN_INTERVAL_MS = 600L
+    }
+}
+
+/**
  * Tracks whether the camera face is present and how opaque the swapped face
  * should be, so the swap:
  *

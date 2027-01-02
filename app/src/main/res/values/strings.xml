@@ -7,7 +7,7 @@
     <string name="status_recognising">Recognising the face in your photo…</string>
     <string name="status_face_locked">Face recognised ✓ — the swap is live</string>
     <string name="status_face_approx">Swap is live with approximate alignment. Tap the face to try another photo for a closer fit.</string>
-    <string name="status_photo_unreadable">That photo could not be read. Please choose a JPG or PNG photo.</string>
+    <string name="status_photo_unreadable">That photo could not be opened. Please try another photo.</string>
     <string name="status_no_face_camera">Face recognised ✓ — bring your face into the camera view</string>
     <string name="status_camera_permission">Camera permission is needed for the live swap. Tap “Enable camera” to allow it.</string>
     <string name="status_model_failed">The face AI could not start on this phone. Please restart the app; if it keeps happening, tell us your phone model.</string>
@@ -44,7 +44,8 @@
     <string name="recording_failed">Recording could not finish. Please try again; if it keeps happening, tell us your phone model.</string>
     <string name="recording_no_audio">Microphone is off, so this video will have no sound. Allow the microphone to record your voice.</string>
     <string name="recording_low_storage">Not enough free space to record video. Please free up some storage first.</string>
-    <string name="recording_flip_disabled">Stop recording before flipping the camera.</string>
+    <string name="recording_flip_wait">Wait a moment — the recording is starting or finishing.</string>
+    <string name="camera_flip_failed">Could not flip the camera — staying on this camera.</string>
     <string name="share_video">Share video</string>
     <string name="share_photo">Share photo</string>
     <string name="action_settings">Settings</string>

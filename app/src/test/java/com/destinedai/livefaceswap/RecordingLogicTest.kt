@@ -114,6 +114,103 @@ class RecordingLogicTest {
     }
 
     @Test
+    fun `camera flip allowed while recording but not starting or stopping`() {
+        // v1.5.1: front/back switch during recording keeps recording
+        // (recorder holds last frame, audio tap is camera-independent).
+        assertTrue(canFlipCamera(RecordingState.RECORDING))
+        assertTrue(canFlipCamera(RecordingState.IDLE))
+        assertTrue(canFlipCamera(RecordingState.ERROR))
+        // Encoder coming up / finalising: flip must wait.
+        assertFalse(canFlipCamera(RecordingState.STARTING))
+        assertFalse(canFlipCamera(RecordingState.STOPPING))
+    }
+
+    @Test
+    fun `camera flip gate debounces rapid flips and one in flight`() {
+        val gate = CameraFlipGate(minIntervalMs = 600L)
+        assertTrue(gate.tryAcquire(1_000L))
+        assertTrue(gate.isInFlight)
+        // Second tap while the rebind is in flight is dropped, however late.
+        assertFalse(gate.tryAcquire(5_000L))
+        gate.release()
+        assertFalse(gate.isInFlight)
+        // Released but inside the debounce interval: still dropped.
+        assertFalse(gate.tryAcquire(1_599L))
+        // Interval elapsed since the accepted flip: allowed again.
+        assertTrue(gate.tryAcquire(1_600L))
+        gate.release()
+        gate.release() // idempotent: safety timeout + settle both release
+        assertFalse(gate.isInFlight)
+        assertTrue(gate.tryAcquire(2_200L))
+    }
+
+    @Test
+    fun `acceptance - mid-record flip three times one recording PTS drift under 40ms`() {
+        // Pure-logic encoding of the phone acceptance: record 10s, flip
+        // front/back 3x mid-recording (700ms rebind gap each), stop once
+        // -> one MP4, monotonic PTS, A/V drift < 40ms. The muxer/encoder
+        // and real camera gaps are phone-only; what is proven here is
+        // that flips never touch the recording lifecycle and the
+        // recorder's held-frame PTS rule (repeat frames stamped "now",
+        // guardedPtsUs monotonic) keeps video time on the wall clock
+        // the audio sample clock also follows.
+        val machine = RecordingStateMachine()
+        assertTrue(machine.beginStart())
+        assertTrue(machine.markRecording())
+        assertFalse(machine.beginStart()) // flips never restart recording
+
+        val gate = CameraFlipGate()
+        val flipStartMs = listOf(2_000L, 5_000L, 8_000L)
+        val rebindGapMs = 700L
+        var flipsDone = 0
+        var gateReleaseAtMs = -1L
+
+        var lastPtsUs = -1L
+        var maxStepUs = 0L
+        val frameIntervalUs = 33_333L // recorder FRAME_INTERVAL_NS
+        val totalFrames = 300 // 10s at 30fps
+        for (frame in 0..totalFrames) {
+            val wallUs = frame * frameIntervalUs
+            val wallMs = wallUs / 1_000L
+            if (gateReleaseAtMs in 0..wallMs) {
+                gate.release()
+                gateReleaseAtMs = -1L
+            }
+            if (flipsDone < flipStartMs.size && wallMs >= flipStartMs[flipsDone]) {
+                // Flip accepted mid-recording; a second tap during the
+                // rebind gap is debounced away.
+                assertTrue(canFlipCamera(machine.state))
+                assertTrue(gate.tryAcquire(wallMs))
+                assertFalse(gate.tryAcquire(wallMs + 100L))
+                gateReleaseAtMs = wallMs + rebindGapMs
+                flipsDone++
+                assertEquals(RecordingState.RECORDING, machine.state)
+            }
+            // New-camera frame stamped at its frame time, held frame
+            // during the gap stamped "now" (VideoRecorder repeatDue):
+            // either way the candidate PTS is the wall clock, never a
+            // reset to zero or the stale pre-flip frame time.
+            val ptsUs = guardedPtsUs(wallUs, lastPtsUs)
+            if (lastPtsUs >= 0L) {
+                assertTrue("PTS must increase: $ptsUs <= $lastPtsUs", ptsUs > lastPtsUs)
+                maxStepUs = maxOf(maxStepUs, ptsUs - lastPtsUs)
+            }
+            lastPtsUs = ptsUs
+        }
+        assertEquals(3, flipsDone)
+        assertTrue("max PTS step ${maxStepUs}us", maxStepUs <= 100_000L)
+        val driftUs = kotlin.math.abs(lastPtsUs - totalFrames * frameIntervalUs)
+        assertTrue("drift ${driftUs}us must be < 40ms", driftUs < 40_000L)
+
+        // One stop finalises the single recording; flip waits while
+        // STOPPING, then is allowed again once idle.
+        assertTrue(machine.beginStop())
+        assertFalse(canFlipCamera(machine.state))
+        machine.markIdle()
+        assertTrue(canFlipCamera(machine.state))
+    }
+
+    @Test
     fun `recording timer formats minutes and seconds`() {
         assertEquals("0:00", formatRecordingTime(0L))
         assertEquals("0:07", formatRecordingTime(7_400L))

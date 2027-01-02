@@ -48,6 +48,9 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
+import androidx.lifecycle.LiveData
+import androidx.lifecycle.Observer
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -118,10 +121,42 @@ class MainActivity : ComponentActivity() {
     private var zoomMaxRatio = 1f
     private var zoomAnimator: ValueAnimator? = null
     private var suppressZoomSlider = false
+    private var zoomStateLiveData: LiveData<ZoomState>? = null
+    private var zoomStateObserver: Observer<ZoomState>? = null
     private val adaptiveQuality = AdaptiveQualityController()
     private var lastAdaptiveCheckMs = 0L
     private lateinit var flipButton: ImageButton
+
+    /** Debounces front/back flips (one rebind in flight, min interval). */
+    private val cameraFlipGate = CameraFlipGate()
+
+    /**
+     * Facing to restore if the in-flight flip's bind fails; null when no
+     * flip is pending or the one-shot revert has already been used, so a
+     * failing revert can never loop. [flipRevertTorchOn] is the torch
+     * intent to restore with it.
+     */
+    private var flipRevertFacing: Int? = null
+    private var flipRevertTorchOn = false
+
+    /** Incremented per accepted flip; guards the gate safety timeout. */
+    private var flipSequence = 0
+
+    /**
+     * Currently bound Preview/ImageAnalysis, so a flip unbinds only
+     * those two use cases instead of unbindAll() — nothing else the
+     * lifecycle may hold is disturbed, and the recorder/muxer (not a
+     * CameraX use case at all) keeps running across the rebind.
+     */
+    private var boundPreview: Preview? = null
+    private var boundAnalysis: ImageAnalysis? = null
     private var camera: Camera? = null
+
+    /**
+     * Torch intent, preserved across flips: unbinding extinguishes the
+     * torch, a successful back-camera bind re-enables it, and the front
+     * camera hides the button without forgetting the intent.
+     */
     private var torchOn = false
     private var lastCaptureUri: Uri? = null
     private var lastCaptureIsVideo = false
@@ -390,25 +425,7 @@ class MainActivity : ComponentActivity() {
         }
         swapToggleButton.setOnClickListener { setSwapEnabled(!swapEngine.swapEnabled) }
         flipButton = findViewById(R.id.flipButton)
-        flipButton.setOnClickListener {
-            if (videoRecorder.isBusy) {
-                Toast.makeText(this, R.string.recording_flip_disabled, Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            torchOn = false
-            updateTorchButton()
-            cameraGeneration++
-            lensFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
-                CameraSelector.LENS_FACING_BACK
-            } else {
-                CameraSelector.LENS_FACING_FRONT
-            }
-            swapEngine.resetTracking()
-            cameraFaceSeen = false
-            torchButton.visibility =
-                if (lensFacing == CameraSelector.LENS_FACING_BACK) View.VISIBLE else View.GONE
-            startCamera()
-        }
+        flipButton.setOnClickListener { flipCamera() }
         enableCameraButton.setOnClickListener {
             requestCameraPermission.launch(Manifest.permission.CAMERA)
         }
@@ -843,11 +860,26 @@ class MainActivity : ComponentActivity() {
     private fun setRecordingChrome(recording: Boolean) {
         val alpha = if (recording) 0.35f else 1f
         for (view in listOf<View>(
-            faceButton, flipButton, modePhoto, modeVideo, swapToggleButton
+            faceButton, modePhoto, modeVideo
         )) {
             view.animate().alpha(alpha).setDuration(250L).start()
             view.isEnabled = !recording
         }
+        // v1.5.1: swap toggle stays live during recording; its alpha
+        // always reflects swap state (1f on / 0.55f off), including
+        // when recording chrome is restored after stopping.
+        swapToggleButton.isEnabled = true
+        swapToggleButton.animate()
+            .alpha(if (swapEngine.swapEnabled) 1f else 0.55f)
+            .setDuration(250L).start()
+        // v1.5.1: flip stays visible and enabled while RECORDING — the
+        // recording continues across the rebind (see flipCamera). Only a
+        // flip already in flight keeps it dimmed/disabled.
+        flipButton.visibility = View.VISIBLE
+        flipButton.animate()
+            .alpha(if (cameraFlipGate.isInFlight) 0.55f else 1f)
+            .setDuration(250L).start()
+        flipButton.isEnabled = !cameraFlipGate.isInFlight
         findViewById<View>(R.id.settingsButton).animate()
             .alpha(alpha).setDuration(250L).start()
         findViewById<View>(R.id.settingsButton).isEnabled = !recording
@@ -870,6 +902,68 @@ class MainActivity : ComponentActivity() {
             setVideoMode(videoMode)
         }
         shutterInner.requestLayout()
+    }
+
+    /**
+     * Front/back switch, including mid-recording (v1.5.1). The recorder
+     * is an independent thread fed by offerFrame and the voice audio tap,
+     * neither of which the rebind touches: during the camera gap it
+     * repeat-renders the last frame and audio keeps flowing, then frames
+     * from the new camera resume (stale-generation frames/results are
+     * dropped in the analyzer callbacks, the swapped-face source
+     * persists, tracking resets and re-acquires, and zoom is re-clamped
+     * to the new camera's range on bind). Blocked only while the encoder
+     * is STARTING/STOPPING (see [canFlipCamera]) and debounced by
+     * [cameraFlipGate]. If the new camera fails to bind, startCamera's
+     * failure path reverts [lensFacing] and rebinds the previous camera
+     * once, so she is never stranded on a dead camera mid-recording.
+     */
+    private fun flipCamera() {
+        if (!canFlipCamera(videoRecorder.stateMachine.state)) {
+            Toast.makeText(this, R.string.recording_flip_wait, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!cameraFlipGate.tryAcquire(SystemClock.uptimeMillis())) return
+        flipRevertFacing = lensFacing
+        flipRevertTorchOn = torchOn
+        val sequence = ++flipSequence
+        // Torch intent is preserved (see torchOn): unbind extinguishes
+        // it, the bind success path re-enables it on a back camera with
+        // a flash and hides the button on the front camera.
+        cameraGeneration++
+        lensFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+            CameraSelector.LENS_FACING_BACK
+        } else {
+            CameraSelector.LENS_FACING_FRONT
+        }
+        swapEngine.resetTracking()
+        cameraFaceSeen = false
+        torchButton.visibility =
+            if (lensFacing == CameraSelector.LENS_FACING_BACK) View.VISIBLE else View.GONE
+        updateTorchButton()
+        flipButton.isEnabled = false
+        flipButton.alpha = 0.55f
+        torchButton.isEnabled = false
+        // Safety: a bind that never settles must not disable flipping
+        // for the rest of the session. flipRevertFacing is deliberately
+        // kept, so a late bind failure can still revert (a newer flip
+        // overwrites it and stale generations are dropped in startCamera).
+        statusHandler.postDelayed({
+            if (sequence == flipSequence && cameraFlipGate.isInFlight) {
+                releaseFlipGate()
+            }
+        }, FLIP_GATE_TIMEOUT_MS)
+        startCamera()
+    }
+
+    /** Re-enables flip/torch chrome after a flip bind settles. */
+    private fun releaseFlipGate() {
+        cameraFlipGate.release()
+        if (::flipButton.isInitialized) {
+            flipButton.isEnabled = true
+            flipButton.animate().alpha(1f).setDuration(150L).start()
+        }
+        if (::torchButton.isInitialized) torchButton.isEnabled = true
     }
 
     private fun saveVoiceClip(clip: File): Boolean {
@@ -1004,13 +1098,28 @@ class MainActivity : ComponentActivity() {
                     .requireLensFacing(facingAtBind)
                     .build()
 
-                provider.unbindAll()
+                // Unbind only the previous Preview+Analysis (v1.5.1,
+                // Gemini item): a mid-recording flip must not disturb
+                // anything else, and the recorder/muxer — fed by
+                // offerFrame/audio tap, not a CameraX use case — stays
+                // alive holding the last frame across this gap. (Today
+                // these are the only bound use cases, so this matches
+                // unbindAll() in effect while staying safe if another
+                // use case is ever bound.) Unbinding an already-unbound
+                // pair after a failed flip is a no-op before the revert
+                // rebind.
+                val previousUseCases = listOfNotNull(boundPreview, boundAnalysis)
+                if (previousUseCases.isNotEmpty()) {
+                    provider.unbind(*previousUseCases.toTypedArray())
+                }
                 // No ViewPort: preview and analysis share the 4:3 aspect
                 // and the overlay maps landmarks with the same FILL_CENTER
                 // maths as PreviewView. A ViewPort crop on top of the
                 // analyzer cropRect double-crops on some devices and
                 // compresses the mesh to half the face width (phone proof).
                 camera = provider.bindToLifecycle(this, selector, preview, analysis)
+                boundPreview = preview
+                boundAnalysis = analysis
                 cameraStarted = true
                 // Real zoom range of THIS camera (front often caps lower
                 // than back): clamp the desired ratio honestly, apply it,
@@ -1022,25 +1131,84 @@ class MainActivity : ComponentActivity() {
                     ZoomLogic.clampZoom(zoomRatio, zoomMinRatio, zoomMaxRatio),
                     animate = false
                 )
-                camera?.cameraInfo?.zoomState?.observe(this) { state ->
+                // Dedupe: each (re)bind replaces the previous observer
+                // instead of stacking one per flip on the old camera.
+                zoomStateObserver?.let { zoomStateLiveData?.removeObserver(it) }
+                val observer = Observer<ZoomState> { state ->
                     if (state != null) {
                         zoomMinRatio = state.minZoomRatio
                         zoomMaxRatio = state.maxZoomRatio
+                        // Keep the desired ratio in sync with hardware
+                        // (e.g. clamped on flip) so pinch/double-tap
+                        // start from the real ratio, not a stale one.
+                        zoomRatio = state.zoomRatio
                         updateZoomUi(state.zoomRatio)
                     }
                 }
+                zoomStateObserver = observer
+                zoomStateLiveData = camera?.cameraInfo?.zoomState
+                zoomStateLiveData?.observe(this, observer)
                 val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
-                if (!hasFlash) torchOn = false
+                // Torch intent survives a flip to the front camera (button
+                // hidden, torch physically off after unbind) so flipping
+                // back restores the light; only a back camera with no
+                // flash unit clears it for good.
+                if (facingAtBind == CameraSelector.LENS_FACING_BACK && !hasFlash) {
+                    torchOn = false
+                }
                 torchButton.visibility =
                     if (facingAtBind == CameraSelector.LENS_FACING_BACK && hasFlash) {
                         View.VISIBLE
                     } else {
                         View.GONE
                     }
+                if (torchOn && facingAtBind == CameraSelector.LENS_FACING_BACK && hasFlash) {
+                    val boundCamera = camera
+                    val future = boundCamera?.cameraControl?.enableTorch(true)
+                    future?.addListener({
+                        try {
+                            future.get()
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Torch restore after flip failed", t)
+                            // Only clear if this camera is still the bound
+                            // one; a newer flip owns the intent now.
+                            if (camera === boundCamera && torchOn) {
+                                torchOn = false
+                                updateTorchButton()
+                            }
+                        }
+                    }, ContextCompat.getMainExecutor(this))
+                }
                 updateTorchButton()
+                // Flip (if any) landed: no revert needed, re-enable flip.
+                flipRevertFacing = null
+                releaseFlipGate()
             } catch (t: Throwable) {
                 if (bindGeneration != cameraGeneration) return@addListener
                 Log.e(TAG, "Camera start failed", t)
+                val revertFacing = flipRevertFacing
+                if (revertFacing != null && revertFacing != facingAtBind) {
+                    // Flip bind failed (possibly mid-recording, where the
+                    // recorder is holding the last frame): revert facing
+                    // and rebind the previous camera once. Clearing
+                    // flipRevertFacing first makes the revert one-shot —
+                    // if it also fails, the path below reports honestly
+                    // instead of looping. The flip gate stays held until
+                    // the revert bind settles.
+                    flipRevertFacing = null
+                    lensFacing = revertFacing
+                    torchOn = flipRevertTorchOn
+                    swapEngine.resetTracking()
+                    cameraFaceSeen = false
+                    cameraGeneration++
+                    Toast.makeText(
+                        this, R.string.camera_flip_failed, Toast.LENGTH_SHORT
+                    ).show()
+                    startCamera()
+                    return@addListener
+                }
+                flipRevertFacing = null
+                releaseFlipGate()
                 cameraStarted = false
                 enableCameraButton.visibility = View.VISIBLE
                 Toast.makeText(this, R.string.capture_failed, Toast.LENGTH_LONG).show()
@@ -1552,88 +1720,363 @@ class MainActivity : ComponentActivity() {
 
     /**
      * Decodes the picked photo downscaled to at most [MAX_PHOTO_DIMENSION]px
-     * (plenty for a face texture, much faster and lighter on memory) and
-     * applies its EXIF rotation so sideways phone photos work too.
+     * (plenty for a face texture, much faster and lighter on memory).
+     *
+     * v1.5.1: accept ANY decodable image (JPEG/PNG/WebP/HEIC/HEIF/
+     * AVIF/BMP/GIF first frame, and anything else the phone can
+     * decode). MIME type and file extension are NEVER trusted or
+     * gated on — providers report null/octet-stream/wrong types for
+     * good photos. The old single-strategy decode rejected every
+     * photo whose BitmapFactory bounds came back unreadable (HEIC/
+     * AVIF on many phones, cloud-backed picker items) and re-opened
+     * the picker stream three times, which some providers refuse.
+     *
+     * Ladder, each stage guarded so one failure falls through:
+     *  1. Read the bytes ONCE (bounded by [MAX_PHOTO_BYTES]; over-cap
+     *     skips byte strategies, it is not a rejection).
+     *  2. BitmapFactory from bytes: bounds + sampled decode.
+     *  3. ImageDecoder (API 28+; minSdk is 26): target size during
+     *     decode (smaller on low-RAM devices), software allocator,
+     *     sRGB target colour space; handles HEIF/AVIF where the
+     *     device codec exists and bakes in EXIF orientation itself.
+     *  4. ContentResolver.loadThumbnail (API 29+): the provider
+     *     generates the image, so it can succeed even when this
+     *     process has no codec for the format; already oriented.
+     *  5. BitmapFactory stream decode (bounds + sampled), for
+     *     over-cap files and providers that only stream.
+     * EXIF orientation is applied manually only to BitmapFactory
+     * results (from the bytes when held), never on top of
+     * ImageDecoder/loadThumbnail results, which are pre-oriented.
      */
     private fun decodePhoto(uri: Uri): Bitmap? {
-        return try {
-            // Bounds FIRST from a stream (v1.5.0): never readBytes() the
-            // whole file into memory — a huge photo could OOM before
-            // sampling. Corrupt/absurd bounds reject cleanly.
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            contentResolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            } ?: return null
-            val plan = photoDecodePlan(bounds.outWidth, bounds.outHeight)
-                ?: return null
+        val bytes = safePhotoStage<ByteArray?>(null) {
+            readPhotoBytesBounded(uri)
+        }
+        if (bytes != null) {
+            val mime = safePhotoStage<String?>(null) {
+                contentResolver.getType(uri)
+            }
+            val decision = photoDecodeDecision(bytes, mimeType = mime)
+            Log.i(
+                TAG,
+                "Photo decode: format=${decision.format} " +
+                    "bytes=${bytes.size} mime=$mime"
+            )
+            if (!decision.attemptDecode) return null
+        } else {
+            Log.i(TAG, "Photo decode: no bytes held, URI strategies only")
+        }
+        val orientation = safePhotoStage(ExifInterface.ORIENTATION_NORMAL) {
+            photoExifOrientation(bytes, uri)
+        }
+        // Low-RAM devices decode to a smaller target from the start
+        // (1024px / 1MP instead of 1600px / 2.56MP).
+        val isLowRam = safePhotoStage(false) {
+            (getSystemService(ACTIVITY_SERVICE)
+                as? android.app.ActivityManager)?.isLowRamDevice == true
+        }
+        val maxDimension = photoMaxDimensionPx(isLowRam)
+        val maxPixels = photoMaxPixels(isLowRam)
+        if (isLowRam) Log.i(TAG, "Photo decode: low-RAM target $maxDimension")
+        // A normalize failure must fall through to the next strategy,
+        // not fail the whole photo.
+        fun finish(decoded: Bitmap?, orient: Int): Bitmap? =
+            decoded?.let {
+                safePhotoStage<Bitmap?>(null) {
+                    normalizePhotoBitmap(it, orient, maxDimension)
+                }
+            }
+        // 2. BitmapFactory from the bytes already in hand.
+        if (bytes != null) {
+            finish(
+                safePhotoStage<Bitmap?>(null) {
+                    decodePhotoWithBitmapFactory(bytes, maxDimension, maxPixels)
+                },
+                orientation
+            )?.let { return it }
+        }
+        // 3. ImageDecoder (API 28+), pre-oriented: no manual EXIF.
+        finish(
+            safePhotoStage<Bitmap?>(null) {
+                decodePhotoWithImageDecoder(bytes, uri, maxDimension, maxPixels)
+            },
+            ExifInterface.ORIENTATION_NORMAL
+        )?.let { return it }
+        // 4. Provider thumbnail (API 29+), pre-oriented.
+        finish(
+            safePhotoStage<Bitmap?>(null) {
+                decodePhotoWithThumbnail(uri, maxDimension)
+            },
+            ExifInterface.ORIENTATION_NORMAL
+        )?.let { return it }
+        // 5. Stream decode fallback (over-cap / stream-only items).
+        finish(
+            safePhotoStage<Bitmap?>(null) {
+                decodePhotoWithStream(uri, maxDimension, maxPixels)
+            },
+            orientation
+        )?.let { return it }
+        Log.e(TAG, "Photo decode: every strategy failed")
+        return null
+    }
+
+    /**
+     * Reads the picked item once, up to [MAX_PHOTO_BYTES]. Returns
+     * null when the stream cannot be opened or the file is over the
+     * cap (URI-based strategies still run); an empty file returns an
+     * empty array so it is rejected without further work.
+     */
+    private fun readPhotoBytesBounded(uri: Uri): ByteArray? {
+        val stream = contentResolver.openInputStream(uri) ?: return null
+        stream.use { input ->
+            val out = java.io.ByteArrayOutputStream(256 * 1024)
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                total += read
+                if (!photoBytesWithinCap(total)) {
+                    Log.i(TAG, "Photo decode: over byte cap, streaming")
+                    return null
+                }
+                out.write(buffer, 0, read)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    /** Bounds + sampled BitmapFactory decode from bytes in hand. */
+    private fun decodePhotoWithBitmapFactory(
+        bytes: ByteArray,
+        maxDimension: Int,
+        maxPixels: Long
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val plan = photoDecodePlan(
+            bounds.outWidth, bounds.outHeight, maxDimension, maxPixels
+        )
+            ?: return null
+        var sample = plan.sampleSize
+        repeat(3) {
             val options = BitmapFactory.Options().apply {
-                inSampleSize = plan.sampleSize
+                inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredColorSpace = android.graphics.ColorSpace.get(
+                    android.graphics.ColorSpace.Named.SRGB
+                )
             }
-            var bitmap = contentResolver.openInputStream(uri)?.use { stream ->
+            val bitmap = BitmapFactory.decodeByteArray(
+                bytes, 0, bytes.size, options
+            )
+            if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) {
+                return bitmap
+            }
+            bitmap?.recycle()
+            sample *= 2
+        }
+        return null
+    }
+
+    /**
+     * ImageDecoder decode (API 28+; minSdk 26 so guarded). Target
+     * size is set from the header so a huge photo is scaled during
+     * decode, and the software allocator keeps pixels readable by
+     * the face pipeline (no hardware bitmaps). Animated images
+     * decode to their first frame.
+     */
+    private fun decodePhotoWithImageDecoder(
+        bytes: ByteArray?,
+        uri: Uri,
+        maxDimension: Int,
+        maxPixels: Long
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT < 28) return null
+        val source = if (bytes != null) {
+            // ByteBuffer overload is API 28; the ByteArray overload
+            // is API 31 and would fail on Android 9-11.
+            android.graphics.ImageDecoder.createSource(
+                java.nio.ByteBuffer.wrap(bytes)
+            )
+        } else {
+            android.graphics.ImageDecoder.createSource(
+                contentResolver, uri
+            )
+        }
+        val bitmap = android.graphics.ImageDecoder.decodeBitmap(source) {
+                decoder, info, _ ->
+            decoder.allocator =
+                android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = true
+            // Face pipeline works in sRGB; convert wide-gamut
+            // (Display-P3 etc.) sources during decode.
+            decoder.setTargetColorSpace(
+                android.graphics.ColorSpace.get(
+                    android.graphics.ColorSpace.Named.SRGB
+                )
+            )
+            val target = photoTargetSize(
+                info.size.width, info.size.height,
+                maxDimension, maxPixels
+            )
+            if (target != null &&
+                (target.first != info.size.width ||
+                    target.second != info.size.height)
+            ) {
+                decoder.setTargetSize(target.first, target.second)
+            }
+        }
+        if (bitmap.width <= 0 || bitmap.height <= 0) {
+            bitmap.recycle()
+            return null
+        }
+        return bitmap
+    }
+
+    /**
+     * Provider-generated thumbnail (API 29+). The provider (photo
+     * picker / MediaStore / cloud app) decodes or transcodes, so
+     * this succeeds for formats this process cannot decode itself.
+     */
+    private fun decodePhotoWithThumbnail(
+        uri: Uri,
+        maxDimension: Int
+    ): Bitmap? {
+        if (Build.VERSION.SDK_INT < 29) return null
+        val bitmap = contentResolver.loadThumbnail(
+            uri,
+            Size(maxDimension, maxDimension),
+            null
+        )
+        if (bitmap.width <= 0 || bitmap.height <= 0) {
+            bitmap.recycle()
+            return null
+        }
+        return bitmap
+    }
+
+    /** Bounds + sampled stream decode; last resort, opens twice. */
+    private fun decodePhotoWithStream(
+        uri: Uri,
+        maxDimension: Int,
+        maxPixels: Long
+    ): Bitmap? {
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        contentResolver.openInputStream(uri)?.use { stream ->
+            BitmapFactory.decodeStream(stream, null, bounds)
+        } ?: return null
+        val plan = photoDecodePlan(
+            bounds.outWidth, bounds.outHeight, maxDimension, maxPixels
+        )
+            ?: return null
+        var sample = plan.sampleSize
+        repeat(3) {
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inPreferredColorSpace = android.graphics.ColorSpace.get(
+                    android.graphics.ColorSpace.Named.SRGB
+                )
+            }
+            val bitmap = contentResolver.openInputStream(uri)?.use {
+                    stream ->
                 BitmapFactory.decodeStream(stream, null, options)
-            } ?: return null
-            if (bitmap.width <= 0 || bitmap.height <= 0) {
-                bitmap.recycle()
-                return null
             }
-            // Honour every EXIF orientation, including flip/transpose.
-            val orientation = safePhotoStage(ExifInterface.ORIENTATION_NORMAL) {
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    ExifInterface(stream).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL
-                    )
-                } ?: ExifInterface.ORIENTATION_NORMAL
+            if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) {
+                return bitmap
             }
-            val matrix = Matrix()
-            when (orientation) {
-                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-                ExifInterface.ORIENTATION_TRANSPOSE -> {
-                    matrix.postRotate(90f); matrix.postScale(-1f, 1f)
-                }
-                ExifInterface.ORIENTATION_TRANSVERSE -> {
-                    matrix.postRotate(270f); matrix.postScale(-1f, 1f)
-                }
-            }
-            if (!matrix.isIdentity) {
-                val transformed = Bitmap.createBitmap(
-                    bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
+            bitmap?.recycle()
+            sample *= 2
+        }
+        return null
+    }
+
+    /** EXIF orientation from the bytes in hand, else from a stream. */
+    private fun photoExifOrientation(bytes: ByteArray?, uri: Uri): Int {
+        val fromBytes = if (bytes != null) {
+            ExifInterface(java.io.ByteArrayInputStream(bytes))
+                .getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
                 )
-                if (transformed !== bitmap) bitmap.recycle()
-                bitmap = transformed
-            }
-            val longest = maxOf(bitmap.width, bitmap.height)
-            if (longest > MAX_PHOTO_DIMENSION) {
-                val scale = MAX_PHOTO_DIMENSION.toFloat() / longest
-                val scaled = Bitmap.createScaledBitmap(
-                    bitmap,
-                    maxOf(1, (bitmap.width * scale).toInt()),
-                    maxOf(1, (bitmap.height * scale).toInt()),
-                    true
-                )
-                if (scaled !== bitmap) bitmap.recycle()
-                bitmap = scaled
-            }
-            if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.hasAlpha()) {
-                val copy = Bitmap.createBitmap(
-                    bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888
-                )
-                val canvas = Canvas(copy)
-                canvas.drawColor(Color.WHITE)
-                canvas.drawBitmap(bitmap, 0f, 0f, null)
-                bitmap.recycle()
-                bitmap = copy
-            }
-            bitmap
-        } catch (t: Throwable) {
-            Log.e(TAG, "Photo decode failed", t)
+        } else {
             null
         }
+        if (fromBytes != null) return fromBytes
+        return contentResolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    }
+
+    /**
+     * Applies EXIF [orientation] (BitmapFactory results only),
+     * downscales to the cap, and flattens alpha/config to opaque
+     * ARGB_8888 on white. Returns null only if the bitmap is empty.
+     */
+    private fun normalizePhotoBitmap(
+        decoded: Bitmap,
+        orientation: Int,
+        maxDimension: Int
+    ): Bitmap? {
+        var bitmap = decoded
+        if (bitmap.width <= 0 || bitmap.height <= 0) {
+            bitmap.recycle()
+            return null
+        }
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL ->
+                matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL ->
+                matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f); matrix.postScale(-1f, 1f)
+            }
+        }
+        if (!matrix.isIdentity) {
+            val transformed = Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
+            )
+            if (transformed !== bitmap) bitmap.recycle()
+            bitmap = transformed
+        }
+        val longest = maxOf(bitmap.width, bitmap.height)
+        if (longest > maxDimension) {
+            val scale = maxDimension.toFloat() / longest
+            val scaled = Bitmap.createScaledBitmap(
+                bitmap,
+                maxOf(1, (bitmap.width * scale).toInt()),
+                maxOf(1, (bitmap.height * scale).toInt()),
+                true
+            )
+            if (scaled !== bitmap) bitmap.recycle()
+            bitmap = scaled
+        }
+        if (bitmap.config != Bitmap.Config.ARGB_8888 || bitmap.hasAlpha()) {
+            val copy = Bitmap.createBitmap(
+                bitmap.width, bitmap.height, Bitmap.Config.ARGB_8888
+            )
+            val canvas = Canvas(copy)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(bitmap, 0f, 0f, null)
+            bitmap.recycle()
+            bitmap = copy
+        }
+        return bitmap
     }
 
     /** Average colour sampled at the photo's landmark points. */
@@ -2185,6 +2628,7 @@ class MainActivity : ComponentActivity() {
         private const val TAG = "MainActivity"
         private const val MAX_PHOTO_DIMENSION = 1600
         private const val MIN_FREE_BYTES_FOR_RECORDING = 150L * 1024 * 1024
+        private const val FLIP_GATE_TIMEOUT_MS = 4_000L
         private const val PREFS = "live_face_swap"
         private const val PREF_VOICE_PRESET = "voice_preset"
     }

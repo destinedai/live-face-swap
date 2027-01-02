@@ -116,6 +116,9 @@ class ControlsClickThroughTest {
                 flip.performClick() // to back camera
                 assertEquals(View.VISIBLE, torch.visibility)
                 torch.performClick() // no camera bound on JVM: graceful no-op
+                // Flip gate stays in-flight until bind settles; on JVM no
+                // bind settles, so advance past the gate safety timeout.
+                ShadowLooper.idleMainLooper(5, java.util.concurrent.TimeUnit.SECONDS)
                 flip.performClick() // back to front
                 assertEquals(View.GONE, torch.visibility)
                 repeat(5) { flip.performClick() }
